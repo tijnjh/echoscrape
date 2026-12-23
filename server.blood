@@ -1,0 +1,391 @@
+/// A small HTTP/1.1 server answering one request per connection. One task takes
+/// connections and reads request heads without blocking, so an idle or slow
+/// client holds up nobody; a set of workers answers the requests.
+namespace echoscrape.server
+
+/// Requests being answered at once.
+priv const WORKERS: u32 = 256
+/// Requests read but not yet taken by a worker.
+priv const QUEUE: u64 = 1024
+/// Connections still sending their request. Past this the oldest is dropped.
+priv const MAX_WAITING: u64 = 512
+priv const MAX_HEAD: u64 = 16_384
+priv const HEAD_TIMEOUT_NS: u64 = 60_000_000_000
+priv const WRITE_TIMEOUT_NS: u64 = 30_000_000_000
+priv const DRAIN_TIMEOUT_NS: u64 = 2_000_000_000
+priv const SWEEP_NS: u64 = 1_000_000_000
+priv const LISTENER: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+priv enum Head {
+    Received { request: echoscrape.Request }
+    TooLarge
+    Invalid
+}
+
+/// A connection whose request head is still arriving.
+priv struct Waiting {
+    received: std.bytes.Bytes,
+    deadline: u64,
+}
+
+/// A connection ready to be answered. Descriptors travel as numbers: whoever
+/// holds the number closes it.
+priv struct Job {
+    fd: i32,
+    head: Head,
+}
+
+pub fn serve(port: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks, http.Client }
+    fails { std.sys.IoError }
+{
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.unspecified_v6(port), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+
+    let poller = std.sys.Poll.open()?
+    defer close_poller(mut poller)
+    std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(listener), std.sys.Token { raw: LISTENER },
+        std.sys.Interest.of(.Readable))?
+
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new(QUEUE)
+    defer std.sync.Channel.release(move jobs)
+    scope(max_concurrency = 256) {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..WORKERS {
+            tasks.push_linear(fork { work(jobs) })
+        }
+        intake(listener, mut poller, jobs)
+        jobs.close()
+        Vec.drain_with(move tasks) { move t => std.tasks.Task.join_ok(move t) }
+    }
+}
+
+/// Accepts connections and reads their request heads, handing each on once complete.
+priv fn intake(listener: std.os.Fd, mut poller: std.sys.Poller, jobs: std.sync.Channel<Job>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    let waiting: Map<i32, Waiting> = Map.new()
+    let next_sweep: u64 = 0
+    while true {
+        let events: Vec<std.sys.PollEvent> = []
+        try {
+            let _ = std.sys.Poll.wait(mut poller, mut events, .Some(SWEEP_NS))?
+        } catch {
+            std.sys.IoError { .. } => std.sys.Clock.sleep(std.time.millis(10)),
+        }
+        for i in 0..events.len() {
+            let token = events[i].token.raw
+            if token == LISTENER {
+                admit(listener, mut poller, mut waiting)
+            } else {
+                advance(token.to_i32(), mut poller, mut waiting, jobs)
+            }
+        }
+        let now = std.sys.Clock.now()
+        if now >= next_sweep {
+            next_sweep = now + SWEEP_NS
+            let open = waiting.keys()
+            for i in 0..open.len() {
+                if waiting.get_view(open[i]) is .Some(entry) {
+                    if now >= entry.deadline { discard(open[i], mut waiting) }
+                }
+            }
+        }
+    }
+}
+
+/// Takes the connections queued on the listener.
+priv fn admit(listener: std.os.Fd, mut poller: std.sys.Poller, mut waiting: Map<i32, Waiting>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    for _ in 0..64 {
+        try {
+            let fd = std.os.into_raw(std.sys.Net.accept(listener)?)
+            make_nonblocking(fd)?
+            if waiting.len() >= MAX_WAITING { drop_oldest(mut waiting) }
+            waiting.insert(fd, Waiting {
+                received: std.bytes.Bytes.new(),
+                deadline: std.sys.Clock.now() + HEAD_TIMEOUT_NS,
+            })
+            std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: fd.to_u64() },
+                std.sys.Interest.of(.Readable))?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind != .WouldBlock {
+                    // Out of descriptors, most likely: make room and try later.
+                    drop_oldest(mut waiting)
+                    std.sys.Clock.sleep(std.time.millis(10))
+                }
+                return
+            },
+        }
+    }
+}
+
+priv fn make_nonblocking(fd: i32) needs { std.sys.Net } fails { std.sys.IoError } {
+    let connection = std.os.from_raw(fd)
+    defer { let _ = std.os.into_raw(move connection) }
+    std.sys.Net.set_nonblocking(connection, true)?
+}
+
+priv fn discard(fd: i32, mut waiting: Map<i32, Waiting>) needs { std.sys.Net } {
+    if waiting.remove(fd) is .Some(_) {
+        let connection = std.os.from_raw(fd)
+        std.sys.Net.close_quiet(move connection)
+    }
+}
+
+priv fn drop_oldest(mut waiting: Map<i32, Waiting>) needs { std.sys.Net } {
+    let open = waiting.keys()
+    let oldest: i32 = -1
+    let earliest: u64 = 0xFFFF_FFFF_FFFF_FFFF
+    for i in 0..open.len() {
+        if waiting.get_view(open[i]) is .Some(entry) {
+            if entry.deadline < earliest {
+                earliest = entry.deadline
+                oldest = open[i]
+            }
+        }
+    }
+    if oldest >= 0 { discard(oldest, mut waiting) }
+}
+
+/// Reads what a waiting connection has sent.
+priv fn advance(fd: i32, mut poller: std.sys.Poller, mut waiting: Map<i32, Waiting>, jobs: std.sync.Channel<Job>)
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let entry = Waiting { received: std.bytes.Bytes.new(), deadline: 0 }
+    if waiting.remove(fd) is .Some(found) { entry = found } else { return }
+    let connection = std.os.from_raw(fd)
+    let before = entry.received.len()
+    let open = true
+    try {
+        open = std.sys.Net.recv_upto(connection, mut entry.received, 4096)? > 0
+    } catch {
+        std.sys.IoError { kind, .. } => open = kind == .WouldBlock,
+    }
+    if !open {
+        std.sys.Net.close_quiet(move connection)
+        return
+    }
+    let head: Option<Head> = .None
+    // The blank line may have started in the previous read.
+    let from = if before > 3 { before - 3 } else { 0 }
+    if head_end(entry.received.view_of(), from) is .Some(end) {
+        head = .Some(if end > MAX_HEAD {
+            .TooLarge
+        } else {
+            parse_head(std.text.from_utf8_lossy(entry.received.view_of()[0..end]))
+        })
+    } else if entry.received.len() > MAX_HEAD {
+        head = .Some(.TooLarge)
+    }
+    let number = std.os.into_raw(move connection)
+    if head is .Some(complete) {
+        try {
+            std.sys.Poll.deregister(mut poller, number)?
+        } catch {
+            std.sys.IoError { .. } => (),
+        }
+        if jobs.send(Job { fd: number, head: complete }) is .Err(_) {
+            let unsent = std.os.from_raw(number)
+            std.sys.Net.close_quiet(move unsent)
+        }
+    } else {
+        waiting.insert(number, entry)
+    }
+}
+
+priv fn work(jobs: std.sync.Channel<Job>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.Client }
+{
+    while true {
+        try {
+            let job = jobs.recv()?
+            let connection = std.os.from_raw(job.fd)
+            answer(connection, job.head)
+            std.sys.Net.close_quiet(move connection)
+        } catch {
+            std.sync.ChannelClosed {} => return,
+        }
+    }
+}
+
+priv fn answer(connection: std.os.Fd, head: Head)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.Client }
+{
+    let head_only = false
+    let response = match head {
+        .Received { request } => {
+            head_only = request.method == "HEAD"
+            echoscrape.respond(request) ?? refusal(400)
+        },
+        .TooLarge => refusal(431),
+        .Invalid => refusal(400),
+    }
+    try {
+        let poller = std.sys.Poll.open()?
+        defer close_poller(mut poller)
+        if send_all(connection, mut poller, serialize(response, head_only))? {
+            std.sys.Net.shutdown_write(connection)?
+            drain(connection, mut poller)?
+        }
+    } catch {
+        // The client went away; there is nobody left to tell.
+        std.sys.IoError { .. } => (),
+    }
+}
+
+priv fn close_poller(mut poller: std.sys.Poller) needs { std.sys.Poll } {
+    try {
+        std.sys.Poll.close(mut poller)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+/// Waits until the connection is ready, or `deadline` on the monotonic clock passes.
+priv fn ready(connection: std.os.Fd, mut poller: std.sys.Poller, flag: std.sys.InterestFlag, deadline: u64) -> bool
+    needs { std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let now = std.sys.Clock.now()
+    if now >= deadline { return false }
+    std.sys.Poll.register_fd(mut poller, std.os.Fd.borrow(connection), std.sys.Token { raw: 1 },
+        std.sys.Interest.of(flag))?
+    let events: Vec<std.sys.PollEvent> = []
+    let count = std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))?
+    std.sys.Poll.deregister_fd(mut poller, std.os.Fd.borrow(connection))?
+    count > 0
+}
+
+/// Writes all of `data`, giving up on a client that takes nothing for too long.
+priv fn send_all(connection: std.os.Fd, mut poller: std.sys.Poller, data: std.bytes.Bytes) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let sent: u64 = 0
+    let deadline = std.sys.Clock.now() + WRITE_TIMEOUT_NS
+    while sent < data.len() {
+        let blocked = false
+        try {
+            sent += std.sys.Net.send_from(connection, data, sent)?
+            deadline = std.sys.Clock.now() + WRITE_TIMEOUT_NS
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if kind != .WouldBlock { fail std.sys.IoError { kind, path } }
+                blocked = true
+            },
+        }
+        if blocked && !ready(connection, mut poller, .Writable, deadline)? { return false }
+    }
+    true
+}
+
+/// Where the blank line ending the header section starts, looking from `from`.
+priv fn head_end(data: [u8], from: u64) -> Option<u64> {
+    let i = from
+    while i + 3 < data.len() {
+        if data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n' { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_head(head: str) -> Head {
+    let lines = std.text.split(head, "\r\n")
+    let first = std.text.split(lines[0], " ")
+    if first.len() != 3 || first[0].is_empty() || first[1].is_empty() || !std.text.starts_with(first[2], "HTTP/1.") {
+        return .Invalid
+    }
+    let host: Option<str> = .None
+    let requested: Option<str> = .None
+    for i in 1..lines.len() {
+        let line = lines[i].clone()
+        let colon = line.find(":") ?? line.len()
+        if colon == line.len() { return .Invalid }
+        let name = std.text.ascii_lower_str(line[0..colon].clone())
+        let value = std.text.trim(line[colon + 1..line.len()].clone())
+        if name == "host" && host.is_none() {
+            host = .Some(value)
+        } else if name == "access-control-request-headers" {
+            requested = .Some(if requested is .Some(earlier) { "$earlier, $value" } else { value })
+        }
+    }
+    if host is .Some(name) {
+        .Received {
+            request: echoscrape.Request {
+                method: first[0].clone(),
+                target: first[1].clone(),
+                host: name.clone(),
+                requested_headers: requested,
+            },
+        }
+    } else {
+        .Invalid
+    }
+}
+
+/// An empty answer to a request that could not be read.
+priv fn refusal(status: u16) -> echoscrape.Response {
+    echoscrape.Response { status, cors: false }
+}
+
+priv fn reason(status: u16) -> str {
+    match status {
+        200 => "OK",
+        204 => "No Content",
+        302 => "Found",
+        400 => "Bad Request",
+        404 => "Not Found",
+        431 => "Request Header Fields Too Large",
+        _ => "Internal Server Error",
+    }
+}
+
+priv fn serialize(response: echoscrape.Response, head_only: bool) -> std.bytes.Bytes needs { std.sys.Clock } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ${response.status} ${reason(response.status)}\r\n")
+    if response.cors { out.push_str("access-control-allow-origin: *\r\n") }
+    if !response.content_type.is_empty() {
+        out.push_str("content-type: ${response.content_type}\r\n")
+    }
+    for i in 0..response.headers.len() {
+        out.push_byte(response.headers[i])
+    }
+    if response.status != 204 {
+        out.push_str("content-length: ${response.body.len()}\r\n")
+    }
+    let date = http.date_header(std.sys.Clock.wall())
+    for i in 0..date.len() {
+        out.push_byte(date[i])
+    }
+    out.push_str("connection: close\r\n\r\n")
+    if !head_only {
+        for i in 0..response.body.len() {
+            out.push_byte(response.body[i])
+        }
+    }
+    out
+}
+
+/// Reads what the client still sends, so that closing does not reset the
+/// connection before the response has arrived.
+priv fn drain(connection: std.os.Fd, mut poller: std.sys.Poller)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let deadline = std.sys.Clock.now() + DRAIN_TIMEOUT_NS
+    let discarded: u64 = 0
+    while discarded < 1_048_576 && ready(connection, mut poller, .Readable, deadline)? {
+        let chunk = std.bytes.Bytes.new()
+        try {
+            let n = std.sys.Net.recv_upto(connection, mut chunk, 4096)?
+            if n == 0 { return }
+            discarded += n
+        } catch {
+            std.sys.IoError { kind, path } => if kind != .WouldBlock { fail std.sys.IoError { kind, path } },
+        }
+    }
+}

@@ -7,3 +7,14 @@ minimal api for scraping metadata, favicons, and text from public sites
 for example, heres the metadata from react.dev:
 
 <img width="572" src="https://github.com/user-attachments/assets/25a8fa08-dc71-4bc3-8d2e-c12d9d84c673" />
+
+## running it
+
+written in Blood (toolchain 0.0.19). listens on port 3000.
+
+```sh
+blood build echoscrape.main
+./echoscrape
+```
+
+`blood check` and `blood test` to verify changes.

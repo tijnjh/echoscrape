@@ -1,0 +1,451 @@
+/// The HTML tokenizer. It produces one token at a time because the tree builder
+/// decides how the text after a tag such as `<script>` or `<title>` is read.
+namespace echoscrape.html
+
+@derive(Copy, Eq)
+pub enum TokenKind { Doctype, Start, End, Comment, Chars, Eof }
+
+@derive(Copy, Eq)
+pub enum State { Data, Rcdata, Rawtext, ScriptData, Plaintext }
+
+pub struct Token {
+    pub kind: TokenKind,
+    pub name: str = "",
+    pub data: str = "",
+    pub attrs: Vec<Attr> = [],
+    pub self_closing: bool = false,
+    /// Set on a doctype that asks for quirks mode.
+    pub quirks: bool = false,
+}
+
+pub struct Tokenizer {
+    pub src: Vec<u8>,
+    pub pos: u64 = 0,
+    pub state: State = .Data,
+    /// The tag that ends the current raw text state.
+    pub raw_tag: str = "",
+    /// The last start tag that did not close itself. As in domino, this is what
+    /// ends the raw text of a self-closing `<title/>` or `<script/>`.
+    pub last_start: str = "",
+    /// True inside SVG or MathML, where CDATA sections are text.
+    pub cdata_ok: bool = false,
+}
+
+pub fn Tokenizer.new(input: str) -> Tokenizer {
+    let raw = std.bytes.of_str(input)
+    let src: Vec<u8> = []
+    let i: u64 = 0
+    if raw.len() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF { i = 3 }
+    while i < raw.len() {
+        if raw[i] == '\r' {
+            src.push('\n')
+            if i + 1 < raw.len() && raw[i + 1] == '\n' { i += 1 }
+        } else {
+            src.push(raw[i])
+        }
+        i += 1
+    }
+    Tokenizer { src }
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == 12 }
+
+priv fn byte_at(src: [u8], i: u64) -> u8 {
+    if i < src.len() { src[i] } else { 0 }
+}
+
+/// Whether `word` (lowercase) is at `i`, ignoring ASCII case.
+priv fn matches_at(src: [u8], i: u64, word: str) -> bool {
+    if i + word.len() > src.len() { return false }
+    for k in 0..word.len() {
+        if std.text.ascii_lower(src[i + k]) != word.byte(k) { return false }
+    }
+    true
+}
+
+/// Whether `</tag` followed by a delimiter is at `i`.
+priv fn closes_at(src: [u8], i: u64, tag: str) -> bool {
+    if tag.is_empty() || byte_at(src, i) != '<' || byte_at(src, i + 1) != '/' { return false }
+    if !matches_at(src, i + 2, tag) { return false }
+    let after = i + 2 + tag.len()
+    if after >= src.len() { return false }
+    is_space(src[after]) || src[after] == '/' || src[after] == '>'
+}
+
+priv fn starts_markup(src: [u8], i: u64) -> bool {
+    let c = byte_at(src, i + 1)
+    c == '!' || c == '?' || std.text.is_ascii_alpha(c) || (c == '/' && i + 2 < src.len())
+}
+
+priv fn code_point(value: u32) -> str {
+    let out = ""
+    std.text.push_char(mut out, std.text.Char.check(value) ?? std.text.Char(0xFFFD))
+    out
+}
+
+/// What the Windows-1252 range 0x80..0x9F means in a numeric reference.
+priv const C1_REPLACEMENTS: [u32; 32] = [
+    0x20AC, 0x81, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021, 0x2C6, 0x2030, 0x160, 0x2039, 0x152, 0x8D, 0x17D, 0x8F,
+    0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x2DC, 0x2122, 0x161, 0x203A, 0x153, 0x9D, 0x17E, 0x178,
+]
+
+/// Reads the character reference whose `&` is at `amp`, appending what it stands
+/// for to `out`, and returns where reading resumes.
+priv fn read_reference(src: [u8], amp: u64, in_attribute: bool, mut out: std.bytes.Bytes) -> u64 {
+    if byte_at(src, amp + 1) == '#' {
+        let i = amp + 2
+        let radix: u32 = 10
+        if byte_at(src, i) == 'x' || byte_at(src, i) == 'X' {
+            radix = 16
+            i += 1
+        }
+        let digits_from = i
+        let value: u32 = 0
+        while i < src.len() {
+            let d = echoscrape.url.hex_value(src[i]).to_u32()
+            if d >= radix { break }
+            value = std.num.min(value * radix + d, 0x11_0000)
+            i += 1
+        }
+        if i == digits_from {
+            out.push_byte('&')
+            return amp + 1
+        }
+        if byte_at(src, i) == ';' { i += 1 }
+        if value >= 0x80 && value <= 0x9F { value = C1_REPLACEMENTS[(value - 0x80).to_u64()] }
+        if value == 0 || value > 0x10_FFFF || (value >= 0xD800 && value <= 0xDFFF) { value = 0xFFFD }
+        let text = code_point(value)
+        out.push_str(text)
+        return i
+    }
+    let end = amp + 1
+    while end < src.len() && end - amp <= 33 && std.text.is_ascii_alnum(src[end]) { end += 1 }
+    if byte_at(src, end) == ';' {
+        let name = std.text.from_utf8_lossy(src[amp + 1..end + 1])
+        if entity(name) is .Some(value) {
+            out.push_str(value)
+            return end + 1
+        }
+    }
+    let k = end
+    while k > amp + 2 {
+        let name = std.text.from_utf8_lossy(src[amp + 1..k])
+        if entity(name) is .Some(value) {
+            let next = byte_at(src, k)
+            if in_attribute && (next == '=' || std.text.is_ascii_alnum(next)) { break }
+            out.push_str(value)
+            return k
+        }
+        k -= 1
+    }
+    out.push_byte('&')
+    amp + 1
+}
+
+/// Text from `from` to `to`, with references decoded and NULs replaced.
+priv fn read_text(src: [u8], from: u64, to: u64, references: bool, in_attribute: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = from
+    while i < to {
+        if references && src[i] == '&' {
+            i = read_reference(src, i, in_attribute, mut out)
+            continue
+        }
+        if src[i] == 0 {
+            out.push_str("\u{FFFD}")
+        } else {
+            out.push_byte(src[i])
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn Tokenizer.next(mut t: Tokenizer) -> Token {
+    if t.state != .Data { return t.next_raw() }
+    loop {
+        if t.pos >= t.src.len() { break Token { kind: .Eof } }
+        if t.src[t.pos] == '<' && starts_markup(t.src, t.pos) && !matches_at(t.src, t.pos, "</>") {
+            if t.read_markup() is .Some(token) { break token }
+            continue
+        }
+        let out = std.bytes.Bytes.new()
+        while t.pos < t.src.len() {
+            let c = t.src[t.pos]
+            // `</>` stands for nothing and does not split the text around it.
+            if c == '<' && matches_at(t.src, t.pos, "</>") {
+                t.pos += 3
+                continue
+            }
+            if c == '<' && starts_markup(t.src, t.pos) { break }
+            if c == '&' {
+                t.pos = read_reference(t.src, t.pos, false, mut out)
+                continue
+            }
+            if c != 0 { out.push_byte(c) }
+            t.pos += 1
+        }
+        if out.len() > 0 {
+            break Token { kind: .Chars, data: std.text.from_utf8_lossy(out.view_of()) }
+        }
+    }
+}
+
+/// The text of a `<title>`, `<style>`, `<script>` or `<plaintext>` element, then its end tag.
+priv fn Tokenizer.next_raw(mut t: Tokenizer) -> Token {
+    if t.pos >= t.src.len() { return Token { kind: .Eof } }
+    let end = match t.state {
+        .Plaintext => t.src.len(),
+        .ScriptData => script_end(t.src, t.pos, t.raw_tag),
+        _ => {
+            let i = t.pos
+            while i < t.src.len() && !closes_at(t.src, i, t.raw_tag) { i += 1 }
+            i
+        },
+    }
+    if end > t.pos {
+        let data = read_text(t.src, t.pos, end, t.state == .Rcdata, false)
+        t.pos = end
+        return Token { kind: .Chars, data }
+    }
+    t.state = .Data
+    match t.read_markup() {
+        .Some(token) => token,
+        .None => Token { kind: .Eof },
+    }
+}
+
+/// Where the script starting at `from` ends, honouring `<!--<script>` escaping.
+priv fn script_end(src: [u8], from: u64, tag: str) -> u64 {
+    let escape: u8 = 0
+    let i = from
+    while i < src.len() {
+        if escape == 0 {
+            if matches_at(src, i, "<!--") {
+                escape = 1
+                i += 2
+                continue
+            }
+            if closes_at(src, i, tag) { return i }
+        } else if matches_at(src, i, "-->") {
+            escape = 0
+            i += 3
+            continue
+        } else if escape == 1 {
+            let after = byte_at(src, i + 7)
+            if matches_at(src, i, "<script") && (is_space(after) || after == '/' || after == '>') {
+                escape = 2
+                i += 7
+                continue
+            }
+            if closes_at(src, i, tag) { return i }
+        } else if closes_at(src, i, "script") {
+            escape = 1
+            i += 8
+            continue
+        }
+        i += 1
+    }
+    src.len()
+}
+
+/// Reads markup starting at a `<`; `.None` when it produces no token.
+priv fn Tokenizer.read_markup(mut t: Tokenizer) -> Option<Token> {
+    let next = byte_at(t.src, t.pos + 1)
+    if next == '!' {
+        if matches_at(t.src, t.pos, "<!--") {
+            t.skip_comment()
+            return .Some(Token { kind: .Comment })
+        }
+        if matches_at(t.src, t.pos, "<!doctype") {
+            return .Some(t.read_doctype())
+        }
+        if t.cdata_ok && matches_at(t.src, t.pos, "<![cdata[") {
+            let from = t.pos + 9
+            let to = from
+            while to < t.src.len() && !matches_at(t.src, to, "]]>") { to += 1 }
+            let data = read_text(t.src, from, to, false, false)
+            t.pos = std.num.min(to + 3, t.src.len())
+            if data.is_empty() { return .None }
+            return .Some(Token { kind: .Chars, data })
+        }
+        t.skip_past('>', t.pos + 2)
+        return .Some(Token { kind: .Comment })
+    }
+    if next == '?' {
+        t.skip_past('>', t.pos + 1)
+        return .Some(Token { kind: .Comment })
+    }
+    if next == '/' {
+        let c = byte_at(t.src, t.pos + 2)
+        if std.text.is_ascii_alpha(c) {
+            t.pos += 2
+            return .Some(t.read_tag(.End))
+        }
+        if c == '>' {
+            t.pos += 3
+            return .None
+        }
+        t.skip_past('>', t.pos + 2)
+        return .Some(Token { kind: .Comment })
+    }
+    t.pos += 1
+    .Some(t.read_tag(.Start))
+}
+
+priv fn Tokenizer.skip_past(mut t: Tokenizer, byte: u8, from: u64) {
+    let i = from
+    while i < t.src.len() && t.src[i] != byte { i += 1 }
+    t.pos = std.num.min(i + 1, t.src.len())
+}
+
+priv fn Tokenizer.skip_comment(mut t: Tokenizer) {
+    let i = t.pos + 4
+    if byte_at(t.src, i) == '>' {
+        t.pos = i + 1
+        return
+    }
+    if matches_at(t.src, i, "->") {
+        t.pos = i + 2
+        return
+    }
+    while i < t.src.len() {
+        if matches_at(t.src, i, "-->") {
+            t.pos = i + 3
+            return
+        }
+        if matches_at(t.src, i, "--!>") {
+            t.pos = i + 4
+            return
+        }
+        i += 1
+    }
+    t.pos = t.src.len()
+}
+
+priv fn Tokenizer.skip_spaces(mut t: Tokenizer) {
+    while t.pos < t.src.len() && is_space(t.src[t.pos]) { t.pos += 1 }
+}
+
+/// A lowercased name ending at a space, `/`, `>` or, for attributes, `=`.
+priv fn Tokenizer.read_name(mut t: Tokenizer, attribute: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    while t.pos < t.src.len() {
+        let c = t.src[t.pos]
+        if is_space(c) || c == '/' || c == '>' || (attribute && c == '=' && out.len() > 0) { break }
+        if c == 0 {
+            out.push_str("\u{FFFD}")
+        } else {
+            out.push_byte(std.text.ascii_lower(c))
+        }
+        t.pos += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn Tokenizer.read_tag(mut t: Tokenizer, kind: TokenKind) -> Token {
+    let token = Token { kind }
+    token.name = t.read_name(false)
+    loop {
+        t.skip_spaces()
+        if t.pos >= t.src.len() { return Token { kind: .Eof } }
+        if t.src[t.pos] == '>' {
+            t.pos += 1
+            break
+        }
+        if t.src[t.pos] == '/' {
+            t.pos += 1
+            if byte_at(t.src, t.pos) == '>' {
+                t.pos += 1
+                token.self_closing = true
+                break
+            }
+            continue
+        }
+        let name = t.read_name(true)
+        let value = ""
+        t.skip_spaces()
+        if byte_at(t.src, t.pos) == '=' {
+            t.pos += 1
+            t.skip_spaces()
+            let quote = byte_at(t.src, t.pos)
+            if quote == '"' || quote == '\'' {
+                let from = t.pos + 1
+                let to = from
+                while to < t.src.len() && t.src[to] != quote { to += 1 }
+                if to >= t.src.len() {
+                    t.pos = to
+                    return Token { kind: .Eof }
+                }
+                value = read_text(t.src, from, to, true, true)
+                t.pos = to + 1
+            } else {
+                let from = t.pos
+                while t.pos < t.src.len() && !is_space(t.src[t.pos]) && t.src[t.pos] != '>' { t.pos += 1 }
+                value = read_text(t.src, from, t.pos, true, true)
+            }
+        }
+        let duplicate = false
+        for i in 0..token.attrs.len() {
+            if token.attrs[i].name == name { duplicate = true }
+        }
+        if !duplicate { token.attrs.push(Attr { name, value }) }
+    }
+    if kind == .Start && !token.self_closing { t.last_start = token.name.clone() }
+    token
+}
+
+/// A quoted string at the cursor, lowercased.
+priv fn Tokenizer.read_quoted(mut t: Tokenizer) -> Option<str> {
+    t.skip_spaces()
+    let quote = byte_at(t.src, t.pos)
+    if quote != '"' && quote != '\'' { return .None }
+    let from = t.pos + 1
+    let to = from
+    while to < t.src.len() && t.src[to] != quote && t.src[to] != '>' { to += 1 }
+    t.pos = if byte_at(t.src, to) == quote { to + 1 } else { to }
+    .Some(std.text.ascii_lower_str(std.text.from_utf8_lossy(t.src[from..to])))
+}
+
+priv const QUIRKS_PREFIXES: [str; 20] = [
+    "+//silmaril//", "-//as//dtd html 3.0", "-//advasoft ltd//", "-//ietf//dtd html", "-//metrius//",
+    "-//microsoft//dtd internet explorer", "-//netscape comm. corp.//", "-//o'reilly and associates//",
+    "-//softquad", "-//spyglass//", "-//sq//", "-//sun microsystems corp.//", "-//w3c//dtd html 3",
+    "-//w3c//dtd html 4.0 frameset//", "-//w3c//dtd html 4.0 transitional//", "-//w3c//dtd html experimental",
+    "-//w3c//dtd w3 html//", "-//w3o//dtd w3 html", "-//webtechs//", "-/w3c/dtd html 4.0 transitional/en",
+]
+
+priv fn Tokenizer.read_doctype(mut t: Tokenizer) -> Token {
+    t.pos += 9
+    t.skip_spaces()
+    let name = t.read_name(false)
+    t.skip_spaces()
+    let public_id: Option<str> = .None
+    let system_id: Option<str> = .None
+    let malformed = false
+    if matches_at(t.src, t.pos, "public") {
+        t.pos += 6
+        public_id = t.read_quoted()
+        malformed = public_id.is_none()
+        system_id = t.read_quoted()
+    } else if matches_at(t.src, t.pos, "system") {
+        t.pos += 6
+        system_id = t.read_quoted()
+        malformed = system_id.is_none()
+    } else if byte_at(t.src, t.pos) != '>' {
+        malformed = true
+    }
+    if t.pos >= t.src.len() { malformed = true }
+    t.skip_past('>', t.pos)
+    let quirks = malformed || name != "html"
+    let public_text = public_id ?? ""
+    if public_text == "html" { quirks = true }
+    for i in 0..QUIRKS_PREFIXES.len() {
+        if public_text.starts_with(QUIRKS_PREFIXES[i]) { quirks = true }
+    }
+    if system_id.is_none() && (public_text.starts_with("-//w3c//dtd html 4.01 frameset//")
+        || public_text.starts_with("-//w3c//dtd html 4.01 transitional//")) {
+        quirks = true
+    }
+    Token { kind: .Doctype, name, quirks }
+}

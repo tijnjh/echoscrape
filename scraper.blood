@@ -1,0 +1,283 @@
+/// Fetching a site and reading its title, favicon and oEmbed data.
+namespace echoscrape
+
+/// Why a request cannot be answered. It is logged and the client gets a 500.
+pub struct Failed {
+    pub reason: str,
+}
+
+pub struct Page {
+    pub url: url.Url,
+    pub doc: html.Document,
+}
+
+priv const MAX_BODY: u64 = 67_108_864
+
+/// Ports `fetch` refuses to connect to.
+priv const BAD_PORTS: [u16; 82] = [
+    1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95, 101, 102, 103, 104, 109,
+    110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179, 389, 427, 465, 512, 513, 514, 515, 526, 530,
+    531, 532, 540, 548, 554, 556, 563, 587, 601, 636, 989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190,
+    5060, 5061, 6000, 6566, 6665, 6666, 6667, 6668, 6669, 6679, 6697, 10080,
+]
+
+pub fn log(line: str) needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+pub fn warn(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(line)
+}
+
+/// The URL a `/…/{host}` parameter names.
+pub fn target_url(raw: str) -> url.Url fails { Failed } {
+    let text = raw.clone()
+    if std.text.ends_with(text, "/") { text = text[0..text.len() - 1].clone() }
+    let start = std.text.ascii_lower_str(text)
+    if !std.text.starts_with(start, "http://") && !std.text.starts_with(start, "https://") {
+        text = "http://$text"
+    }
+    let parsed = absolute_url(text)?
+    if parsed.host == "localhost" || parsed.host == "127.0.0.1" || parsed.host == "::1" {
+        fail Failed { reason: "access to localhost not allowed" }
+    }
+    parsed
+}
+
+priv fn absolute_url(text: str) -> url.Url fails { Failed } {
+    try {
+        url.parse(text)?
+    } catch {
+        url.BadUrl {} => fail Failed { reason: "invalid URL: $text" },
+    }
+}
+
+/// Refuses what `fetch` refuses: credentials in the URL and blocked ports.
+priv fn check_fetchable(target: url.Url) fails { Failed } {
+    if target.has_credentials() { fail Failed { reason: "URL includes credentials" } }
+    let port = target.port ?? target.default_port()
+    for i in 0..BAD_PORTS.len() {
+        if BAD_PORTS[i] == port { fail Failed { reason: "bad port" } }
+    }
+}
+
+priv fn client_request(address: str, head: bool, compressed: bool) -> http.ClientRequest fails { http.InvalidHeader } {
+    let request = if head { http.ClientRequest.head(address) } else { http.ClientRequest.get(address) }
+    let timeout = http.ClientTimeout { connect_ms: 10_000, headers_ms: 300_000, total_ms: 600_000, idle_ms: 300_000 }
+    let prepared = request
+        .with_header("Accept", "*/*")?
+        .with_header("Accept-Language", "*")?
+        .with_timeout(timeout)
+        .with_max_response_bytes(MAX_BODY)
+    if compressed { prepared.with_header("Accept-Encoding", "gzip, deflate")? } else { prepared }
+}
+
+/// One request, redirects followed. `.None` means the reply could not be read,
+/// which some servers cause when asked to compress, with headers such as
+/// `Connection: Transfer-Encoding`.
+priv fn attempt(address: str, head: bool, compressed: bool) -> Option<http.ClientResponse>
+    needs { http.Client }
+    fails { Failed }
+{
+    try {
+        let redirects = http.RedirectConfig { max_redirects: 20, allow_https_downgrade: true }
+        .Some(http.execute_with_redirects(client_request(address, head, compressed)?, redirects)?)
+    } catch {
+        http.ClientError.Response { kind, .. } => match kind {
+            .Malformed { .. } if compressed => .None,
+            _ => fail Failed { reason: "cannot fetch $address: ${std.text.show(kind)}" },
+        },
+        http.ClientError.Request { kind, .. } => fail Failed { reason: "cannot fetch $address: ${std.text.show(kind)}" },
+        _ => fail Failed { reason: "cannot fetch $address: invalid header" },
+    }
+}
+
+/// Fetches a URL and returns the decoded body. Any status counts as an answer.
+priv fn fetch(target: url.Url, head: bool) -> Vec<u8> needs { http.Client } fails { Failed } {
+    check_fetchable(target)?
+    let address = target.without_fragment()
+    let first = attempt(address, head, true)?
+    let answer = if first.is_some() { first } else { attempt(address, head, false)? }
+    if answer is .Some(response) {
+        if head { return [] }
+        let encoding = response.headers.get("content-encoding") ?? ""
+        return decode_body(response.body.clone(), encoding)?
+    }
+    fail Failed { reason: "cannot fetch $address" }
+}
+
+/// Undoes `Content-Encoding`, including the codings `fetch` accepts without
+/// asking for them. A body in any other coding is left alone. As with `fetch`, a
+/// compressed stream that stops short yields what it held.
+priv fn decode_body(move body: Vec<u8>, encoding: str) -> Vec<u8> fails { Failed } {
+    if encoding.is_empty() || body.is_empty() { return body }
+    let codings = std.text.split(std.text.ascii_lower_str(encoding), ",")
+    for i in 0..codings.len() {
+        let coding = std.text.trim(codings[i])
+        if coding != "gzip" && coding != "x-gzip" && coding != "deflate" && coding != "br" && coding != "zstd" {
+            return body
+        }
+    }
+    let data = body
+    let i = codings.len()
+    while i > 0 {
+        i -= 1
+        data = match std.text.trim(codings[i]) {
+            "deflate" => inflate(data)?,
+            "br" => unbrotli(data)?,
+            "zstd" => unzstd(data)?,
+            _ => gunzip(data)?,
+        }
+    }
+    data
+}
+
+priv fn gunzip(data: Vec<u8>) -> Vec<u8> fails { Failed } {
+    let out: Vec<u8> = []
+    let decoder = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: MAX_BODY })
+    try {
+        let at: u64 = 0
+        while at < data.len() {
+            let (used, made) = decoder.push_bounded(data[at..data.len()], MAX_BODY, mut out)?
+            if used == 0 && made == 0 { break }
+            at += used
+        }
+        let _ = decoder.finish(mut out)?
+    } catch {
+        std.compress.gzip.Error.Truncated => (),
+        std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt
+        | std.compress.gzip.Error.ChecksumMismatch | std.compress.gzip.Error.OutputTooLarge => {
+            fail Failed { reason: "bad gzip body" }
+        },
+    }
+    out
+}
+
+/// Servers send `deflate` both with and without the zlib wrapper.
+priv fn inflate(data: Vec<u8>) -> Vec<u8> fails { Failed } {
+    let out: Vec<u8> = []
+    let options = std.compress.deflate.Options { max_out: MAX_BODY }
+    try {
+        if data.len() >= 1 && (data[0] & 0x0F) == 8 {
+            let _ = std.compress.deflate.inflate_zlib_prefix_into(data, options, mut out)?
+        } else {
+            let _ = std.compress.deflate.inflate_prefix_into(data, options, MAX_BODY, mut out)?
+        }
+    } catch {
+        _ => fail Failed { reason: "bad deflate body" },
+    }
+    out
+}
+
+priv fn unbrotli(data: Vec<u8>) -> Vec<u8> fails { Failed } {
+    let out: Vec<u8> = []
+    try {
+        let _ = brotli.decompress_into(data, mut out, MAX_BODY)?
+    } catch {
+        brotli.Error.Truncated => (),
+        _ => fail Failed { reason: "bad brotli body" },
+    }
+    out
+}
+
+priv fn unzstd(data: Vec<u8>) -> Vec<u8> fails { Failed } {
+    let out: Vec<u8> = []
+    try {
+        let _ = std.compress.zstd.decompress_into(data, MAX_BODY, mut out)?
+    } catch {
+        std.compress.zstd.Error.Truncated => (),
+        _ => fail Failed { reason: "bad zstd body" },
+    }
+    out
+}
+
+priv fn without_bom(text: str) -> str {
+    if std.text.starts_with(text, "\u{FEFF}") { text[3..text.len()].clone() } else { text.clone() }
+}
+
+/// Fetches and parses the site a parameter names.
+pub fn load(raw: str) -> Page needs { http.Client } fails { Failed } {
+    let target = target_url(raw)?
+    let body = fetch(target, false)?
+    let text = without_bom(std.text.from_utf8_lossy(body))
+    // The original builds an empty document, title included, for an empty body.
+    if text.is_empty() { text = "<!DOCTYPE html><title></title>" }
+    let doc = html.parse(text)
+    Page { url: target, doc }
+}
+
+/// The first element matching `selector`.
+pub fn Page.find(page: Page, selector: str) -> Option<u32> needs { std.sys.Stdio } fails { Failed } {
+    let found: Option<u32> = try {
+        css.query_selector(page.doc, selector)?
+    } catch {
+        css.BadSelector {} => fail Failed { reason: "bad selector $selector" },
+    }
+    if found.is_some() {
+        log("found element for selector $selector")
+    } else {
+        warn("no elements found for selector $selector")
+    }
+    found
+}
+
+/// The `name` attribute of the first element matching `selector`.
+pub fn Page.attribute(page: Page, selector: str, name: str) -> Option<str> needs { std.sys.Stdio } fails { Failed } {
+    if page.find(selector)? is .Some(node) { page.doc.attr(node, name) } else { .None }
+}
+
+/// The favicon the page links to, or its `/favicon.ico` when that can be requested.
+pub fn Page.favicon(page: Page) -> Option<str> needs { http.Client, std.sys.Stdio } fails { Failed } {
+    let link = page.find("link[rel=\"icon\"]")?
+    if link.is_none() { link = page.find("link[rel=\"shortcut icon\"]")? }
+    if link.is_none() { link = page.find("link[rel=\"apple-touch-icon\"]")? }
+    let href = if link is .Some(node) { page.doc.attr(node, "href") ?? "" } else { "" }
+    let base = page.url.href()
+
+    if href.is_empty() {
+        let fallback = "$base/favicon.ico"
+        try {
+            let _ = fetch(absolute_url(fallback)?, true)?
+            log("/favicon.ico exists")
+            return .Some(fallback)
+        } catch {
+            Failed { .. } => {
+                warn("no favicon found")
+                return .None
+            },
+        }
+    }
+
+    log("favicon found in HTML → $href")
+    if std.text.starts_with(href, "/") {
+        let rest = href[1..href.len()].clone()
+        return .Some("$base$rest")
+    }
+    .Some(href)
+}
+
+/// The document the page's oEmbed link points at.
+pub fn Page.oembed(page: Page) -> Option<std.json.Value> needs { http.Client, std.sys.Stdio } fails { Failed } {
+    let link: u32 = 0
+    if page.find("link[type=\"application/json+oembed\"]")? is .Some(node) {
+        link = node
+    } else {
+        log("website doesn't seem to have oembed, skipping...")
+        return .None
+    }
+    log("detected oembed")
+    let href = page.doc.attr(link, "href") ?? ""
+    if href.is_empty() { return .None }
+
+    let body = fetch(absolute_url(href)?, false)?
+    let text = without_bom(std.text.from_utf8_lossy(body))
+    try {
+        .Some(std.json.Value.parse(text)?)
+    } catch {
+        std.json.Bad { .. } => fail Failed { reason: "oembed is not JSON: $href" },
+    }
+}

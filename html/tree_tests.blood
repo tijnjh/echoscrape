@@ -1,0 +1,67 @@
+namespace echoscrape.html
+
+/// A compact rendering of a subtree, for comparing shapes.
+priv fn outline(d: Document, node: u32, mut out: str) {
+    let n = node.to_u64()
+    let at = d.nodes[n].first
+    if d.nodes[n].content != NONE { at = d.nodes[d.nodes[n].content.to_u64()].first }
+    while at != NONE {
+        let a = at.to_u64()
+        if d.nodes[a].kind == .Element {
+            std.text.push(mut out, "<")
+            std.text.push(mut out, d.nodes[a].name)
+            for i in 0..d.nodes[a].attrs.len() {
+                std.text.push(mut out, " ")
+                std.text.push(mut out, d.nodes[a].attrs[i].name)
+                std.text.push(mut out, "=")
+                std.text.push(mut out, d.nodes[a].attrs[i].value)
+            }
+            std.text.push(mut out, ">")
+            outline(d, at, mut out)
+            std.text.push(mut out, "</>")
+        } else if d.nodes[a].kind == .Text {
+            std.text.push(mut out, d.nodes[a].data)
+        }
+        at = d.nodes[a].next
+    }
+}
+
+priv fn shape(input: str) -> str {
+    let d = parse(input)
+    let out = ""
+    outline(d, DOCUMENT, mut out)
+    out
+}
+
+test "builds the implied document structure" {
+    assert shape("") == "<html><head></><body></></>"
+    assert shape("<title>a &amp; b</title><p>x") == "<html><head><title>a & b</></><body><p>x</></></>"
+}
+
+test "closes paragraphs and repairs formatting" {
+    assert shape("<p>a<div>b</div>") == "<html><head></><body><p>a</><div>b</></></>"
+    assert shape("<b><i>x</b>y</i>") == "<html><head></><body><b><i>x</></><i>y</></></>"
+    assert shape("<b><p>x</b>y</p>") == "<html><head></><body><b></><p><b>x</>y</></></>"
+}
+
+test "fosters content out of tables" {
+    assert shape("<table>a<tr><td>b</table>")
+        == "<html><head></><body>a<table><tbody><tr><td>b</></></></></></>"
+}
+
+test "keeps raw text raw" {
+    assert shape("<noscript><p>x</p></noscript>") == "<html><head><noscript><p>x</p></></><body></></>"
+    assert shape("<body><script><!--<script></script>--></script>y")
+        == "<html><head></><body><script><!--<script></script>--></>y</></>"
+    assert shape("<textarea>\n\n<b></textarea>") == "<html><head></><body><textarea>\n<b></></></>"
+}
+
+test "reads foreign content" {
+    assert shape("<svg viewbox=1><foreignobject><div>x</div></foreignobject><path/></svg>y")
+        == "<html><head></><body><svg viewBox=1><foreignObject><div>x</></><path></></>y</></>"
+}
+
+test "decodes references" {
+    assert shape("<p title='&copy &notit; &#x41;&lt'>&notit;&#128;")
+        == "<html><head></><body><p title=© &notit; A<>¬it;€</></></>"
+}

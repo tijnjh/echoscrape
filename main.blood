@@ -1,0 +1,14 @@
+namespace echoscrape
+
+pub fn main() needs { std.sys.Host } fails { std.sys.IoError } {
+    let client = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { std.sys.Host } {
+        // A client that hangs up early must not end the process.
+        std.sys.Process.ignore_sigpipe()
+        provide { std.tasks.PoolTasks } {
+            provide { http.ClientFetch(client), http.DnsLookup } {
+                server.serve(3000)?
+            }
+        }
+    }
+}

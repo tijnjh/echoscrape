@@ -1,0 +1,61 @@
+namespace echoscrape.url
+
+priv fn href_of(input: str) -> str {
+    try {
+        let u = parse(input)?
+        u.href()
+    } catch {
+        BadUrl {} => "ERR",
+    }
+}
+
+test "normalizes like new URL" {
+    assert href_of("http://react.dev") == "http://react.dev/"
+    assert href_of("HTTP:////React.DEV:00080/a") == "http://react.dev/a"
+    assert href_of("https://a.com:443") == "https://a.com/"
+    assert href_of("http://a.com:8080/x y?q=a b#f g") == "http://a.com:8080/x%20y?q=a%20b#f%20g"
+    assert href_of("http://a.com\\b\\c") == "http://a.com/b/c"
+    assert href_of("http://a.com/a/%2E%2e/b/./c/..") == "http://a.com/b/"
+    assert href_of("http://a.com/x^y|z{}`<>\"") == "http://a.com/x%5Ey|z%7B%7D%60%3C%3E%22"
+    assert href_of("  http://a.com/ b c ") == "http://a.com/%20b%20c"
+    assert href_of("http://a.com:/x") == "http://a.com/x"
+    assert href_of("http://@a.com/") == "http://a.com/"
+    assert href_of("http://u:p@a.com/") == "http://u:p@a.com/"
+}
+
+test "normalizes hosts" {
+    assert href_of("http://127.1") == "http://127.0.0.1/"
+    assert href_of("http://2130706433") == "http://127.0.0.1/"
+    assert href_of("http://0x7f.1/") == "http://127.0.0.1/"
+    assert href_of("http://[0:0:0:0:0:0:0:1]/") == "http://[::1]/"
+    assert href_of("http://[0:0:0:0:0:ffff:7f00:1]/") == "http://[::ffff:7f00:1]/"
+    assert href_of("http://[::ffff:127.0.0.1]/") == "http://[::ffff:7f00:1]/"
+    assert href_of("http://%41%2e%63om/") == "http://a.com/"
+    assert href_of("http://a_b.com./") == "http://a_b.com./"
+    assert href_of("http://ünïcode.de/ü?q='ü'#f ü") == "http://xn--ncode-cta3g.de/%C3%BC?q=%27%C3%BC%27#f%20%C3%BC"
+    assert href_of("http://faß.de/") == "http://xn--fa-hia.de/"
+    assert href_of("http://ＥＸＡＭＰＬＥ。com/") == "http://example.com/"
+}
+
+test "rejects invalid URLs" {
+    assert href_of("http://999.999.999.999/") == "ERR"
+    assert href_of("http://a.1/") == "ERR"
+    assert href_of("http://foo.09/") == "ERR"
+    assert href_of("http://exa mple.com") == "ERR"
+    assert href_of("http:// a.com") == "ERR"
+    assert href_of("http://a.com:99999") == "ERR"
+    assert href_of("http://") == "ERR"
+    assert href_of("ftp://a.com") == "ERR"
+}
+
+test "decodes like Hono" {
+    assert decode("a%20b%2Fc%3F", false) == "a b/c?"
+    assert decode("a%20b%2Fc%3F", true) == "a b%2Fc%3F"
+    assert decode("%2541", false) == "%41"
+    assert decode("full%FF", false) == "full%FF"
+    assert decode("%C3%BC%zz%", false) == "ü%zz%"
+    assert query_param("sel%65ctor=h1&selector=p", "selector") == .Some("h1")
+    assert query_param("x=1&selector=a+%3E+b", "selector") == .Some("a > b")
+    assert query_param("selector", "selector") == .Some("")
+    assert query_param("x=1", "selector") == .None
+}

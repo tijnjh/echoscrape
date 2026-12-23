@@ -1,0 +1,1095 @@
+/// `querySelector` as domino implements it (its port of the Zest selector
+/// engine), so that a selector matches, misses or fails exactly as it did there.
+/// Domino's private `!` and `/attr/` extensions are refused.
+namespace echoscrape.css
+
+pub struct BadSelector {}
+
+@derive(Copy, Eq)
+priv enum Comb { Same, Descendant, Child, Adjacent, Sibling }
+
+priv enum Simple {
+    Any,
+    Type { name: str },
+    Attribute { key: str, op: str, value: str, insensitive: bool },
+    FirstChild,
+    LastChild,
+    OnlyChild,
+    Nth { group: i64, offset: i64, from_end: bool, same_type: bool },
+    NthMatch { group: i64, offset: i64, from_end: bool, chains: Vec<Chain> },
+    Root,
+    Empty,
+    FirstOfType,
+    LastOfType,
+    OnlyOfType,
+    Not { chains: Vec<Chain> },
+    Is { chains: Vec<Chain> },
+    Has { selector: str },
+    Contains { text: str },
+    Lang { code: str },
+    Dir { direction: str },
+    Scope,
+    Checked,
+    Indeterminate,
+    Enabled,
+    Disabled,
+    Required,
+    Optional,
+    ReadOnly,
+    ReadWrite,
+    AnyLink,
+    LocalLink,
+    Default,
+    Valid,
+    Invalid,
+    InRange,
+    OutOfRange,
+    Focus,
+    Everything,
+    /// Fails when evaluated, though the selector compiles.
+    Raises,
+}
+
+priv struct Step {
+    /// How to get to this step's element from the one matched to its right.
+    comb: Comb,
+    simples: Vec<Simple>,
+}
+
+priv struct Chain {
+    steps: Vec<Step>,
+    /// The tag name candidates are narrowed to, "*" for any.
+    qname: str,
+}
+
+priv struct Parsed {
+    simple: Simple,
+    end: u64,
+}
+
+// The grammar, rule for rule.
+
+priv fn at(s: [u8], i: u64) -> u8 { if i < s.len() { s[i] } else { 0 } }
+
+priv fn is_space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+priv fn is_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
+
+priv fn is_hex(c: u8) -> bool { echoscrape.url.hex_value(c) != 255 }
+
+priv fn utf8_len(lead: u8) -> u64 {
+    if lead < 0xC0 { 1 } else if lead < 0xE0 { 2 } else if lead < 0xF0 { 3 } else { 4 }
+}
+
+/// The end of the CSS escape at `i`, or `i` when there is none.
+priv fn escape_end(s: [u8], i: u64) -> u64 {
+    if at(s, i) != '\\' || i + 1 >= s.len() { return i }
+    let c = s[i + 1]
+    if is_hex(c) {
+        let end = i + 2
+        while end < s.len() && end < i + 7 && is_hex(s[end]) { end += 1 }
+        let next = at(s, end)
+        if end < s.len() && (next == '\r' || next == '\n' || next == '\t' || next == ' ') { end += 1 }
+        return end
+    }
+    if c == '\r' || c == '\n' { return i }
+    std.num.min(i + 1 + utf8_len(c), s.len())
+}
+
+/// The end of the CSS identifier at `i`, or `i` when there is none.
+priv fn ident_end(s: [u8], i: u64) -> u64 {
+    let digit_at = if at(s, i) == '-' { i + 1 } else { i }
+    if std.text.is_ascii_digit(at(s, digit_at)) { return i }
+    let p = i
+    while p < s.len() {
+        let c = s[p]
+        let escaped = escape_end(s, p)
+        if escaped > p {
+            p = escaped
+        } else if c >= 0xC3 || (c == 0xC2 && at(s, p + 1) >= 0xA0) {
+            p += utf8_len(c)
+        } else if is_word(c) || c == '-' {
+            p += 1
+        } else {
+            break
+        }
+    }
+    std.num.min(p, s.len())
+}
+
+priv fn push_code_point(mut out: std.bytes.Bytes, value: u32) fails { BadSelector } {
+    if value > 0x10_FFFF { fail BadSelector {} }
+    let text = ""
+    std.text.push_char(mut text, std.text.Char.check(value) ?? std.text.Char(0xFFFD))
+    out.push_str(text)
+}
+
+priv fn hex_number(s: [u8], from: u64, to: u64) -> u32 {
+    let value: u32 = 0
+    for i in from..to {
+        value = std.num.min(value * 16 + echoscrape.url.hex_value(s[i]).to_u32(), 0x11_0000)
+    }
+    value
+}
+
+/// Removes the escapes of an identifier or, when `string`, of a quoted string,
+/// where an escaped line break stands for nothing.
+priv fn unescape(s: [u8], string: bool) -> str fails { BadSelector } {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if string && s[i] == '\\' && (at(s, i + 1) == '\n' || at(s, i + 1) == '\r' || at(s, i + 1) == 12) {
+            i += if at(s, i + 1) == '\r' && at(s, i + 2) == '\n' { 3 } else { 2 }
+            continue
+        }
+        let end = escape_end(s, i)
+        if end > i {
+            if is_hex(s[i + 1]) {
+                let digits = i + 1
+                while digits < end && is_hex(s[digits]) { digits += 1 }
+                push_code_point(mut out, hex_number(s, i + 1, digits))?
+            } else {
+                out.push_str(std.text.from_utf8_lossy(s[i + 1..end]))
+            }
+            i = end
+            continue
+        }
+        out.push_byte(s[i])
+        i += 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn decode_ident(s: [u8]) -> str fails { BadSelector } { unescape(s, false)? }
+
+priv fn unquote(s: [u8]) -> str fails { BadSelector } {
+    if s.is_empty() { return "" }
+    let quote = s[0]
+    if quote == '"' || quote == '\'' {
+        let end = if s[s.len() - 1] == quote { s.len() - 1 } else { s.len() }
+        let from: u64 = 1
+        return unescape(s[from..std.num.max(end, from)], true)?
+    }
+    if ident_end(s, 0) == s.len() { return decode_ident(s)? }
+    std.text.from_utf8_lossy(s)
+}
+
+/// The end of a quoted run starting at `i`, or `i` when it is not closed. With
+/// `literal`, a backslash does not escape the closing quote.
+priv fn quoted_end(s: [u8], i: u64, literal: bool) -> u64 {
+    let quote = s[i]
+    let p = i + 1
+    // Where the string would end if a `\"` were read as a backslash and a quote.
+    let fallback = i
+    while p < s.len() {
+        if !literal && s[p] == '\\' && at(s, p + 1) == quote {
+            fallback = p + 2
+            p += 2
+        } else if s[p] == quote {
+            return p + 1
+        } else {
+            p += 1
+        }
+    }
+    fallback
+}
+
+/// Scans the argument of `(...)` or `[...]`, which may nest two levels deeper.
+priv fn inside_end(s: [u8], i: u64, open: u8, close: u8, depth: u32, literal: bool) -> u64 {
+    let p = i
+    while p < s.len() {
+        let c = s[p]
+        if c == '"' || c == '\'' {
+            if depth >= 2 { break }
+            let end = quoted_end(s, p, literal)
+            if end == p { break }
+            p = end
+            continue
+        }
+        if c == open && depth < 2 {
+            let end = inside_end(s, p + 1, open, close, depth + 1, literal)
+            if at(s, end) == close && end < s.len() {
+                p = end + 1
+                continue
+            }
+        }
+        if c == '\\' && depth < 2 {
+            let next = at(s, p + 1)
+            if next == '"' || next == '\'' || next == close {
+                p += 2
+                continue
+            }
+        }
+        if c == close { break }
+        p += 1
+    }
+    p
+}
+
+priv fn is_case_flagged(value: [u8]) -> bool {
+    let n = value.len()
+    if n < 2 || (value[n - 1] != 'i' && value[n - 1] != 'I') { return false }
+    let c = value[n - 2]
+    c == '"' || c == '\'' || is_space(c)
+}
+
+priv fn attribute(s: [u8], name_end: u64, from: u64, op_end: u64, value_end: u64) -> Simple fails { BadSelector } {
+    let key = decode_ident(s[from + 1..name_end])?
+    if op_end == name_end {
+        return Simple.Attribute { key, op: "-", value: "", insensitive: false }
+    }
+    let op = std.text.from_utf8_lossy(s[name_end..op_end])
+    let last = value_end
+    let insensitive = is_case_flagged(s[op_end..value_end])
+    if insensitive {
+        last -= 1
+        while last > op_end && is_space(s[last - 1]) { last -= 1 }
+    }
+    let value = unquote(s[op_end..last])?
+    Simple.Attribute { key, op, value, insensitive }
+}
+
+/// Where the argument starting at `i` meets its `close`. A `\"` that leaves the
+/// selector unbalanced is read the other way, as the regular expression does.
+priv fn argument_end(s: [u8], i: u64, open: u8, close: u8) -> Option<u64> {
+    for attempt in 0..2 {
+        let end = inside_end(s, i, open, close, 0, attempt == 1)
+        if at(s, end) == close && end < s.len() { return .Some(end) }
+    }
+    .None
+}
+
+/// A class, id, pseudo-class or attribute selector at `i`.
+priv fn simple_at(s: [u8], i: u64) -> Option<Parsed> fails { BadSelector } {
+    let c = at(s, i)
+    if c == '.' || c == '#' {
+        let end = ident_end(s, i + 1)
+        if end == i + 1 { return .None }
+        let value = decode_ident(s[i + 1..end])?
+        let simple = if c == '.' {
+            Simple.Attribute { key: "class", op: "~=", value, insensitive: false }
+        } else {
+            Simple.Attribute { key: "id", op: "=", value, insensitive: false }
+        }
+        return .Some(Parsed { simple, end })
+    }
+    if c == ':' {
+        let end = ident_end(s, i + 1)
+        if end == i + 1 { return .None }
+        let name = decode_ident(s[i..end])?
+        if at(s, end) == '(' {
+            if argument_end(s, end + 1, '(', ')') is .Some(close) {
+                let simple = pseudo(name, s[end + 1..close])?
+                return .Some(Parsed { simple, end: close + 1 })
+            }
+        }
+        let simple = pseudo(name, s[end..end])?
+        return .Some(Parsed { simple, end })
+    }
+    if c == '[' {
+        let name_end = ident_end(s, i + 1)
+        if name_end == i + 1 { return .None }
+        // An operator is `=`, optionally after one non-word character.
+        let first = at(s, name_end)
+        let longer = name_end + 1 < s.len() && !is_word(first) && at(s, name_end + 1) == '='
+        for attempt in 0..2 {
+            let op_end = if attempt == 0 && longer {
+                name_end + 2
+            } else if first == '=' {
+                name_end + 1
+            } else {
+                continue
+            }
+            if argument_end(s, op_end, '[', ']') is .Some(close) {
+                let simple = attribute(s, name_end, i, op_end, close)?
+                return .Some(Parsed { simple, end: close + 1 })
+            }
+        }
+        if first == ']' && name_end < s.len() {
+            let simple = attribute(s, name_end, i, name_end, name_end)?
+            return .Some(Parsed { simple, end: name_end + 1 })
+        }
+    }
+    .None
+}
+
+priv struct NthPattern {
+    group: i64,
+    offset: i64,
+}
+
+priv fn number_at(s: [u8], from: u64) -> Option<i64> {
+    let i = from
+    let value: i64 = 0
+    while i < s.len() && std.text.is_ascii_digit(s[i]) {
+        value = std.num.min(value * 10 + (s[i] - '0').to_i64(), 1_000_000_000_000)
+        i += 1
+    }
+    if i == from { .None } else { .Some(value) }
+}
+
+/// `an+b`, `even`, `odd` or a plain number.
+priv fn parse_nth(param: str) -> NthPattern fails { BadSelector } {
+    let compact = ""
+    for i in 0..param.len() {
+        let c = param.byte(i)
+        if !is_space(c) {
+            if c >= 128 { fail BadSelector {} }
+            std.text.push_byte(mut compact, c)
+        }
+    }
+    let text = if compact == "even" {
+        "2n+0"
+    } else if compact == "odd" {
+        "2n+1"
+    } else if !std.text.contains(compact, "n") {
+        "0n$compact"
+    } else {
+        compact
+    }
+    let s = std.bytes.of_str(text)
+    let i: u64 = 0
+    let negative = at(s, i) == '-'
+    if at(s, i) == '-' || at(s, i) == '+' { i += 1 }
+    let group: i64 = 1
+    if number_at(s, i) is .Some(value) { group = value }
+    while std.text.is_ascii_digit(at(s, i)) { i += 1 }
+    if at(s, i) != 'n' { fail BadSelector {} }
+    i += 1
+    let minus = at(s, i) == '-'
+    if at(s, i) == '-' || at(s, i) == '+' { i += 1 }
+    let offset: i64 = 0
+    if number_at(s, i) is .Some(value) { offset = if minus { 0 - value } else { value } }
+    while std.text.is_ascii_digit(at(s, i)) { i += 1 }
+    if i != s.len() { fail BadSelector {} }
+    NthPattern { group: if negative { 0 - group } else { group }, offset }
+}
+
+priv fn nth(param: str, from_end: bool, same_type: bool) -> Simple fails { BadSelector } {
+    let pattern = parse_nth(param)?
+    Simple.Nth { group: pattern.group, offset: pattern.offset, from_end, same_type }
+}
+
+/// `:nth-match(an+b, selector)`.
+priv fn nth_match(param: str, from_end: bool) -> Simple fails { BadSelector } {
+    let parts = std.text.split(param, ",")
+    let pattern = parse_nth(std.text.trim(parts[0]))?
+    let rest = ""
+    for i in 1..parts.len() {
+        if i > 1 { std.text.push(mut rest, ",") }
+        std.text.push(mut rest, std.text.trim(parts[i]))
+    }
+    let chains = compile_group(rest)?
+    Simple.NthMatch { group: pattern.group, offset: pattern.offset, from_end, chains }
+}
+
+priv fn pseudo(name: str, raw: [u8]) -> Simple fails { BadSelector } {
+    if raw.is_empty() {
+        return match name {
+            ":first-child" => Simple.FirstChild,
+            ":last-child" => Simple.LastChild,
+            ":only-child" => Simple.OnlyChild,
+            ":root" => Simple.Root,
+            ":empty" => Simple.Empty,
+            ":first-of-type" => Simple.FirstOfType,
+            ":last-of-type" => Simple.LastOfType,
+            ":only-of-type" => Simple.OnlyOfType,
+            ":checked" => Simple.Checked,
+            ":indeterminate" => Simple.Indeterminate,
+            ":enabled" => Simple.Enabled,
+            ":disabled" => Simple.Disabled,
+            ":required" => Simple.Required,
+            ":optional" => Simple.Optional,
+            ":read-only" => Simple.ReadOnly,
+            ":read-write" => Simple.ReadWrite,
+            ":any-link" => Simple.AnyLink,
+            ":local-link" => Simple.LocalLink,
+            ":default" => Simple.Default,
+            ":valid" => Simple.Valid,
+            ":invalid" => Simple.Invalid,
+            ":in-range" => Simple.InRange,
+            ":out-of-range" => Simple.OutOfRange,
+            ":scope" => Simple.Scope,
+            ":focus" => Simple.Focus,
+            ":has" | ":contains" | ":lang" | ":dir" => Simple.Everything,
+            _ => Simple.Raises,
+        }
+    }
+    let param = unquote(raw)?
+    match name {
+        ":nth-child" => nth(param, false, false)?,
+        ":nth-last-child" => nth(param, true, false)?,
+        ":nth-of-type" => nth(param, false, true)?,
+        ":nth-last-of-type" => nth(param, true, true)?,
+        ":nth-match" => nth_match(param, false)?,
+        ":nth-last-match" => nth_match(param, true)?,
+        ":not" => {
+            let chains = compile_group(param)?
+            Simple.Not { chains }
+        },
+        ":is" | ":matches" => {
+            let chains = compile_group(param)?
+            Simple.Is { chains }
+        },
+        ":has" => Simple.Has { selector: param },
+        ":contains" => Simple.Contains { text: param },
+        ":lang" => Simple.Lang { code: param },
+        ":dir" => Simple.Dir { direction: param },
+        ":first-child" | ":last-child" | ":only-child" | ":empty" | ":first-of-type" | ":last-of-type"
+        | ":only-of-type" | ":checked" | ":indeterminate" | ":enabled" | ":disabled" | ":required" | ":optional"
+        | ":any-link" | ":local-link" | ":default" | ":valid" | ":invalid" | ":in-range" | ":out-of-range" => {
+            Simple.Raises
+        },
+        _ => fail BadSelector {},
+    }
+}
+
+priv struct Combinator {
+    op: u8,
+    end: u64,
+}
+
+priv fn skip_spaces(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len() && s[i] == ' ' { i += 1 }
+    i
+}
+
+priv fn is_operator(s: [u8], i: u64) -> bool {
+    if i >= s.len() { return false }
+    let c = s[i]
+    c != ' ' && !is_word(c) && c != '*' && c != '.' && c != '#' && c != '\\'
+}
+
+priv fn combinator_at(s: [u8], i: u64) -> Option<Combinator> {
+    if at(s, i) == ' ' {
+        let k = skip_spaces(s, i)
+        if is_operator(s, k) && at(s, k + 1) == ' ' {
+            let end = skip_spaces(s, k + 1)
+            if end < s.len() { return .Some(Combinator { op: s[k], end }) }
+        }
+        if k < s.len() { return .Some(Combinator { op: ' ', end: k }) }
+        return .None
+    }
+    if is_operator(s, i) && skip_spaces(s, i + 1) < s.len() {
+        return .Some(Combinator { op: s[i], end: i + 1 })
+    }
+    .None
+}
+
+priv struct Group {
+    chain: Chain,
+    /// What follows the comma that ended this chain.
+    rest: str,
+}
+
+/// Compiles one selector of a comma separated list.
+priv fn compile_one(selector: str) -> Group fails { BadSelector } {
+    let trimmed = std.text.trim(selector)
+    let s = std.bytes.of_str(trimmed)
+    let steps: Vec<Step> = []
+    let simples: Vec<Simple> = []
+    let qname = "*"
+    let i: u64 = 0
+    while i < s.len() {
+        let j = skip_spaces(s, i)
+        let name_end = ident_end(s, j)
+        if at(s, j) == '*' && j < s.len() {
+            simples.push(.Any)
+            qname = "*"
+            i = j + 1
+        } else if name_end > j {
+            qname = decode_ident(s[j..name_end])?
+            if qname == "*" {
+                simples.push(.Any)
+            } else {
+                simples.push(Simple.Type { name: std.text.lower(qname) })
+            }
+            i = name_end
+        } else if simple_at(s, i)? is .Some(parsed) {
+            qname = "*"
+            i = parsed.end
+            simples.push(.Any)
+            let Parsed { simple, .. } = parsed
+            simples.push(move simple)
+        } else {
+            fail BadSelector {}
+        }
+        loop {
+            if simple_at(s, i)? is .Some(parsed) {
+                i = parsed.end
+                let Parsed { simple, .. } = parsed
+                simples.push(move simple)
+            } else {
+                break
+            }
+        }
+        if at(s, i) == '!' { fail BadSelector {} }
+        let comb = Comb.Same
+        if combinator_at(s, i) is .Some(found) {
+            i = found.end
+            if found.op == ',' {
+                steps.push(Step { comb, simples })
+                let rest = std.text.from_utf8_lossy(s[i..s.len()])
+                return Group { chain: Chain { steps, qname }, rest }
+            }
+            comb = match found.op {
+                ' ' => .Descendant,
+                '>' => .Child,
+                '+' => .Adjacent,
+                '~' => .Sibling,
+                _ => fail BadSelector {},
+            }
+        }
+        steps.push(Step { comb, simples })
+        simples = []
+    }
+    Group { chain: Chain { steps, qname }, rest: "" }
+}
+
+priv fn compile_group(selector: str) -> Vec<Chain> fails { BadSelector } {
+    let chains: Vec<Chain> = []
+    let rest = selector.clone()
+    loop {
+        let Group { chain, rest: left } = compile_one(rest)?
+        chains.push(move chain)
+        if left.is_empty() { break }
+        rest = left
+    }
+    chains
+}
+
+// Walking the tree.
+
+priv fn parent_of(d: echoscrape.html.Document, node: u32) -> u32 { d.nodes[node.to_u64()].parent }
+
+priv fn previous_element(d: echoscrape.html.Document, node: u32) -> u32 {
+    let n = d.nodes[node.to_u64()].prev
+    while n != echoscrape.html.NONE && d.nodes[n.to_u64()].kind != .Element { n = d.nodes[n.to_u64()].prev }
+    n
+}
+
+priv fn next_element(d: echoscrape.html.Document, node: u32) -> u32 {
+    let n = d.nodes[node.to_u64()].next
+    while n != echoscrape.html.NONE && d.nodes[n.to_u64()].kind != .Element { n = d.nodes[n.to_u64()].next }
+    n
+}
+
+priv fn first_element(d: echoscrape.html.Document, node: u32) -> u32 {
+    let n = d.nodes[node.to_u64()].first
+    while n != echoscrape.html.NONE && d.nodes[n.to_u64()].kind != .Element { n = d.nodes[n.to_u64()].next }
+    n
+}
+
+priv fn last_element(d: echoscrape.html.Document, node: u32) -> u32 {
+    let n = d.nodes[node.to_u64()].last
+    while n != echoscrape.html.NONE && d.nodes[n.to_u64()].kind != .Element { n = d.nodes[n.to_u64()].prev }
+    n
+}
+
+priv fn has_element_parent(d: echoscrape.html.Document, node: u32) -> bool {
+    let parent = parent_of(d, node)
+    if parent == echoscrape.html.NONE { return false }
+    let kind = d.nodes[parent.to_u64()].kind
+    kind == .Element || kind == .Document
+}
+
+priv fn is_html(d: echoscrape.html.Document, node: u32) -> bool {
+    d.nodes[node.to_u64()].kind == .Element && d.nodes[node.to_u64()].ns == .Html
+}
+
+/// The element's name when it is an HTML element, else "".
+priv fn html_name(d: echoscrape.html.Document, node: u32) -> str {
+    if is_html(d, node) { d.nodes[node.to_u64()].name.clone() } else { "" }
+}
+
+/// Whether two elements have the same `nodeName`.
+priv fn same_name(d: echoscrape.html.Document, a: u32, b: u32) -> bool {
+    is_html(d, a) == is_html(d, b) && d.nodes[a.to_u64()].name == d.nodes[b.to_u64()].name
+}
+
+/// What `getAttribute` returns; HTML elements ignore the case of the name.
+priv fn get_attribute(d: echoscrape.html.Document, node: u32, key: str) -> Option<str> {
+    if is_html(d, node) { d.attr(node, std.text.ascii_lower_str(key)) } else { d.attr(node, key) }
+}
+
+priv fn has_attribute(d: echoscrape.html.Document, node: u32, key: str) -> bool {
+    get_attribute(d, node, key).is_some()
+}
+
+priv fn enumerated(value: Option<str>, allowed: [str], missing: str, invalid: str) -> str {
+    match value {
+        .None => missing.clone(),
+        .Some(text) => {
+            let lower = std.text.ascii_lower_str(text)
+            for i in 0..allowed.len() {
+                if allowed[i] == lower { return lower }
+            }
+            invalid.clone()
+        },
+    }
+}
+
+priv const INPUT_TYPES: [str; 23] = [
+    "text", "hidden", "search", "tel", "url", "email", "password", "datetime", "date", "month", "week", "time",
+    "datetime-local", "number", "range", "color", "checkbox", "radio", "file", "submit", "image", "reset", "button",
+]
+priv const BUTTON_TYPES: [str; 4] = ["submit", "reset", "button", "menu"]
+priv const MENU_TYPES: [str; 3] = ["context", "popup", "toolbar"]
+priv const METHODS: [str; 3] = ["get", "post", "dialog"]
+priv const ENCTYPES: [str; 3] = ["application/x-www-form-urlencoded", "multipart/form-data", "text/plain"]
+priv const AUTOCOMPLETE: [str; 2] = ["on", "off"]
+
+/// Whether domino's element for `tag` has a boolean property called `key`.
+priv fn is_boolean_property(tag: str, key: str) -> bool {
+    match key {
+        "async" | "defer" => tag == "script",
+        "autofocus" => match tag {
+            "button" | "fieldset" | "input" | "keygen" | "label" | "meter" | "object" | "output" | "progress"
+            | "select" | "textarea" => true,
+            _ => false,
+        },
+        "autoplay" | "controls" | "loop" => tag == "audio" || tag == "video",
+        "checked" => tag == "input" || tag == "menuitem",
+        "compact" => tag == "dl" || tag == "menu" || tag == "ol" || tag == "ul" || tag == "dir",
+        "declare" => tag == "object" || tag == "output" || tag == "progress",
+        "default" => tag == "menuitem" || tag == "track",
+        "disabled" => match tag {
+            "button" | "fieldset" | "input" | "keygen" | "label" | "meter" | "object" | "optgroup" | "option"
+            | "output" | "progress" | "select" | "textarea" | "menuitem" => true,
+            _ => false,
+        },
+        "multiple" => tag == "input" || tag == "select",
+        "open" => tag == "details" || tag == "dialog",
+        "required" => tag == "input" || tag == "select" || tag == "textarea",
+        "reversed" => tag == "ol",
+        "scoped" => tag == "style",
+        "seamless" => tag == "iframe",
+        _ => false,
+    }
+}
+
+/// An attribute domino reads back through a property that rewrites its value.
+priv fn property(d: echoscrape.html.Document, node: u32, key: str) -> Option<str> {
+    let tag = html_name(d, node)
+    if is_boolean_property(tag, key) { return .Some("true") }
+    match key {
+        "content" if tag == "template" => .Some("[object Object]"),
+        "type" => match tag {
+            "button" | "fieldset" | "keygen" | "label" | "meter" => {
+                .Some(enumerated(d.attr(node, "type"), BUTTON_TYPES, "submit", "submit"))
+            },
+            "input" => .Some(enumerated(d.attr(node, "type"), INPUT_TYPES, "text", "text")),
+            "menu" => .Some(enumerated(d.attr(node, "type"), MENU_TYPES, "toolbar", "toolbar")),
+            "textarea" => .Some("textarea"),
+            "menuitem" => .Some("command"),
+            _ => .None,
+        },
+        "method" if tag == "form" => .Some(enumerated(d.attr(node, "method"), METHODS, "get", "get")),
+        "enctype" | "encoding" if tag == "form" => {
+            .Some(enumerated(d.attr(node, "enctype"), ENCTYPES, ENCTYPES[0], ENCTYPES[0]))
+        },
+        "autocomplete" if tag == "form" => .Some(enumerated(d.attr(node, "autocomplete"), AUTOCOMPLETE, "on", "on")),
+        "value" if tag == "textarea" => .Some(d.text_content(node)),
+        _ => .None,
+    }
+}
+
+/// The value an attribute selector compares, `.None` when it cannot match.
+priv fn selected_value(d: echoscrape.html.Document, node: u32, key: str) -> Option<str> fails { BadSelector } {
+    if node == echoscrape.html.DOCUMENT {
+        // The document has no `getAttribute`, which domino calls unguarded here;
+        // other names read the document's own properties.
+        return match key {
+            "title" | "href" | "src" | "domain" | "cookie" | "referrer" | "baseURI" | "forms" | "images" | "links"
+            | "scripts" | "embeds" | "plugins" => fail BadSelector {},
+            "dir" | "fgColor" | "vlinkColor" | "bgColor" => .Some(""),
+            "charset" | "characterSet" | "inputEncoding" => .Some("UTF-8"),
+            "contentType" => .Some("text/html"),
+            "nodeType" => .Some("9"),
+            "nodeName" => .Some("#document"),
+            _ => .None,
+        }
+    }
+    match key {
+        "for" => if html_name(d, node) == "label" { .Some(d.attr(node, "for") ?? "") } else { .None },
+        "class" => d.attr(node, "class"),
+        "href" | "src" | "id" | "lang" | "dir" | "style" | "accessKey" | "hidden" | "tabIndex" => {
+            get_attribute(d, node, key)
+        },
+        "title" => match get_attribute(d, node, key) {
+            .Some(value) => if value.is_empty() { .None } else { .Some(value) },
+            .None => .None,
+        },
+        _ => {
+            if !has_attribute(d, node, key) { return .None }
+            match property(d, node, key) {
+                .Some(value) => .Some(value),
+                .None => get_attribute(d, node, key),
+            }
+        },
+    }
+}
+
+/// Whether `value` stands in `attr` between spaces or the ends.
+priv fn has_word(attr: str, value: str) -> bool {
+    if !value.is_empty() { return std.text.contains(" $attr ", " $value ") }
+    // Domino loops forever when an empty word is not found this way.
+    attr.is_empty() || std.text.starts_with(attr, " ") || std.text.ends_with(attr, " ") || std.text.contains(attr, "  ")
+}
+
+priv fn compare(op: str, attr: str, value: str) -> bool fails { BadSelector } {
+    match op {
+        "-" => true,
+        "=" => attr == value,
+        "*=" => std.text.contains(attr, value),
+        "~=" => has_word(attr, value),
+        "|=" => attr == value || std.text.starts_with(attr, "$value-"),
+        "^=" => std.text.starts_with(attr, value),
+        "$=" => std.text.ends_with(attr, value),
+        "!=" => attr != value,
+        _ => fail BadSelector {},
+    }
+}
+
+priv fn nth_position(
+    d: echoscrape.html.Document,
+    node: u32,
+    group: i64,
+    offset: i64,
+    from_end: bool,
+    same_type: bool,
+    chains: Vec<Chain>,
+) -> bool fails { BadSelector } {
+    if !has_element_parent(d, node) { return false }
+    let parent = parent_of(d, node)
+    let rel = if from_end { last_element(d, parent) } else { first_element(d, parent) }
+    let pos: i64 = 0
+    while rel != echoscrape.html.NONE {
+        let counted = if !chains.is_empty() {
+            matches_any(d, rel, chains)?
+        } else {
+            !same_type || same_name(d, rel, node)
+        }
+        if counted { pos += 1 }
+        if rel == node {
+            pos -= offset
+            if group != 0 && pos != 0 { return pos % group == 0 && (pos < 0) == (group < 0) }
+            return pos == 0
+        }
+        rel = if from_end { previous_element(d, rel) } else { next_element(d, rel) }
+    }
+    false
+}
+
+priv fn is_first_of_type(d: echoscrape.html.Document, node: u32) -> bool {
+    if !has_element_parent(d, node) { return false }
+    let other = previous_element(d, node)
+    while other != echoscrape.html.NONE {
+        if same_name(d, other, node) { return false }
+        other = previous_element(d, other)
+    }
+    true
+}
+
+priv fn is_last_of_type(d: echoscrape.html.Document, node: u32) -> bool {
+    if !has_element_parent(d, node) { return false }
+    let other = next_element(d, node)
+    while other != echoscrape.html.NONE {
+        if same_name(d, other, node) { return false }
+        other = next_element(d, other)
+    }
+    true
+}
+
+priv fn input_value(d: echoscrape.html.Document, node: u32, key: str) -> str { d.attr(node, key) ?? "" }
+
+priv fn in_range(d: echoscrape.html.Document, node: u32) -> bool {
+    if html_name(d, node) != "input" { return false }
+    let value = input_value(d, node, "value")
+    let above = match std.bytes.cmp(std.bytes.of_str(value), std.bytes.of_str(input_value(d, node, "min"))) {
+        .Greater => true,
+        _ => false,
+    }
+    let below = match std.bytes.cmp(std.bytes.of_str(value), std.bytes.of_str(input_value(d, node, "max"))) {
+        .Greater => false,
+        _ => true,
+    }
+    above && below
+}
+
+priv fn is_disabled(d: echoscrape.html.Document, node: u32) -> bool {
+    is_boolean_property(html_name(d, node), "disabled") && d.attr(node, "disabled").is_some()
+}
+
+priv fn is_enabled(d: echoscrape.html.Document, node: u32) -> bool {
+    if is_disabled(d, node) { return false }
+    let kind = d.attr(node, "type") ?? ""
+    match html_name(d, node) {
+        "input" => !std.text.eq_ignore_ascii_case(kind, "hidden"),
+        "a" | "area" | "embed" | "link" | "li" | "object" | "ol" | "param" | "script" | "source" | "style" | "ul" => {
+            kind != "hidden"
+        },
+        _ => true,
+    }
+}
+
+priv fn is_read_only(d: echoscrape.html.Document, node: u32) -> bool fails { BadSelector } {
+    let html = html_name(d, node)
+    if (html == "input" || html == "textarea") && d.attr(node, "readonly").is_some() { return true }
+    if node == echoscrape.html.DOCUMENT { fail BadSelector {} }
+    // The tag name counts in any namespace.
+    let name = std.text.ascii_lower_str(d.nodes[node.to_u64()].name)
+    let field = name == "input" || name == "textarea"
+    (!field || is_disabled(d, node)) && d.attr(node, "contenteditable").is_none()
+}
+
+priv fn is_link(d: echoscrape.html.Document, node: u32) -> bool {
+    match html_name(d, node) {
+        "a" | "area" | "link" => true,
+        _ => false,
+    }
+}
+
+/// Whether an integer attribute reads as something other than zero.
+priv fn is_nonzero_integer(value: str) -> bool {
+    let s = std.bytes.of_str(value)
+    let i: u64 = 0
+    while i < s.len() && is_space(s[i]) { i += 1 }
+    if at(s, i) == '-' || at(s, i) == '+' { i += 1 }
+    while at(s, i) == '0' { i += 1 }
+    std.text.is_ascii_digit(at(s, i))
+}
+
+/// Domino searches `textContent`, and the `value` property of an element with
+/// no text. A numeric `value` has no `indexOf`.
+priv fn contains_text(d: echoscrape.html.Document, node: u32, text: str) -> bool fails { BadSelector } {
+    if node == echoscrape.html.DOCUMENT { return text.is_empty() }
+    let content = d.text_content(node)
+    if content.is_empty() {
+        match html_name(d, node) {
+            "input" | "button" | "option" | "param" | "data" => content = input_value(d, node, "value"),
+            "li" | "progress" | "meter" => if is_nonzero_integer(input_value(d, node, "value")) { fail BadSelector {} },
+            _ => (),
+        }
+    }
+    std.text.contains(content, text)
+}
+
+/// The nearest non-empty `lang` or canonical `dir` of an element or its ancestors.
+priv fn inherited(d: echoscrape.html.Document, node: u32, key: str) -> Option<str> {
+    let n = node
+    while n != echoscrape.html.NONE {
+        if is_html(d, n) {
+            let value = d.attr(n, key) ?? ""
+            if key == "dir" {
+                value = std.text.ascii_lower_str(value)
+                if value != "ltr" && value != "rtl" && value != "auto" { value = "" }
+            }
+            if !value.is_empty() { return .Some(value) }
+        }
+        n = parent_of(d, n)
+    }
+    .None
+}
+
+priv fn matches_simple(d: echoscrape.html.Document, node: u32, simple: Simple) -> bool fails { BadSelector } {
+    let element = node != echoscrape.html.DOCUMENT
+    match simple {
+        .Any => true,
+        .Type { name } => element && std.text.lower(d.nodes[node.to_u64()].name) == name,
+        .Attribute { key, op, value, insensitive } => {
+            if selected_value(d, node, key)? is .Some(attr) {
+                if insensitive {
+                    compare(op, std.text.lower(attr), std.text.lower(value))?
+                } else {
+                    compare(op, attr, value)?
+                }
+            } else {
+                false
+            }
+        },
+        .FirstChild => element && previous_element(d, node) == echoscrape.html.NONE && has_element_parent(d, node),
+        .LastChild => element && next_element(d, node) == echoscrape.html.NONE && has_element_parent(d, node),
+        .OnlyChild => element && previous_element(d, node) == echoscrape.html.NONE
+            && next_element(d, node) == echoscrape.html.NONE && has_element_parent(d, node),
+        .Nth { group, offset, from_end, same_type } => {
+            let none: Vec<Chain> = []
+            nth_position(d, node, group, offset, from_end, same_type, none)?
+        },
+        .NthMatch { group, offset, from_end, chains } => {
+            nth_position(d, node, group, offset, from_end, false, chains)?
+        },
+        .Root => {
+            if !element { fail BadSelector {} }
+            node == first_element(d, echoscrape.html.DOCUMENT)
+        },
+        .Empty => d.nodes[node.to_u64()].first == echoscrape.html.NONE,
+        .FirstOfType => is_first_of_type(d, node),
+        .LastOfType => is_last_of_type(d, node),
+        .OnlyOfType => is_first_of_type(d, node) && is_last_of_type(d, node),
+        .Not { chains } => !matches_any(d, node, chains)?,
+        .Is { chains } => matches_any(d, node, chains)?,
+        .Has { selector } => first_match(d, node, selector)?.is_some(),
+        .Contains { text } => contains_text(d, node, text)?,
+        .Lang { code } => {
+            if inherited(d, node, "lang") is .Some(value) { std.text.starts_with(value, code) } else { false }
+        },
+        .Dir { direction } => {
+            if inherited(d, node, "dir") is .Some(value) { value == direction } else { false }
+        },
+        .Scope => {
+            if !element { fail BadSelector {} }
+            node == first_element(d, echoscrape.html.DOCUMENT)
+        },
+        .Checked => is_boolean_property(html_name(d, node), "checked") && d.attr(node, "checked").is_some(),
+        .Indeterminate => !(is_boolean_property(html_name(d, node), "checked") && d.attr(node, "checked").is_some()),
+        .Enabled => is_enabled(d, node),
+        .Disabled => is_disabled(d, node),
+        .Required => is_boolean_property(html_name(d, node), "required") && d.attr(node, "required").is_some(),
+        .Optional => !(is_boolean_property(html_name(d, node), "required") && d.attr(node, "required").is_some()),
+        .ReadOnly => is_read_only(d, node)?,
+        .ReadWrite => !is_read_only(d, node)?,
+        .AnyLink => is_link(d, node),
+        .LocalLink => {
+            // Domino reads `window.location` for a link with a destination.
+            if is_link(d, node) && d.attr(node, "href").is_some() { fail BadSelector {} }
+            false
+        },
+        .Default => html_name(d, node) == "option" && d.attr(node, "selected").is_some(),
+        .Valid => false,
+        .Invalid => true,
+        .InRange => in_range(d, node),
+        .OutOfRange => !in_range(d, node),
+        .Focus => {
+            if !element { fail BadSelector {} }
+            false
+        },
+        .Everything => true,
+        .Raises => fail BadSelector {},
+    }
+}
+
+priv fn matches_step(d: echoscrape.html.Document, node: u32, chain: Chain, step: u64) -> bool fails { BadSelector } {
+    for i in 0..chain.steps[step].simples.len() {
+        if !matches_simple(d, node, chain.steps[step].simples[i])? { return false }
+    }
+    true
+}
+
+/// Matches right to left, taking the nearest candidate of each step without backtracking.
+priv fn matches_chain(d: echoscrape.html.Document, node: u32, chain: Chain) -> bool fails { BadSelector } {
+    // An empty selector compiles, and fails once it is asked about an element.
+    if chain.steps.is_empty() { fail BadSelector {} }
+    let current = node
+    let i = chain.steps.len()
+    while i > 0 {
+        i -= 1
+        match chain.steps[i].comb {
+            .Same => if !matches_step(d, current, chain, i)? { return false },
+            .Descendant => loop {
+                current = parent_of(d, current)
+                if current == echoscrape.html.NONE { return false }
+                if matches_step(d, current, chain, i)? { break }
+            },
+            .Child => {
+                current = parent_of(d, current)
+                if current == echoscrape.html.NONE || !matches_step(d, current, chain, i)? { return false }
+            },
+            .Adjacent => {
+                current = previous_element(d, current)
+                if current == echoscrape.html.NONE || !matches_step(d, current, chain, i)? { return false }
+            },
+            .Sibling => loop {
+                current = previous_element(d, current)
+                if current == echoscrape.html.NONE { return false }
+                if matches_step(d, current, chain, i)? { break }
+            },
+        }
+    }
+    true
+}
+
+priv fn matches_any(d: echoscrape.html.Document, node: u32, chains: Vec<Chain>) -> bool fails { BadSelector } {
+    for i in 0..chains.len() {
+        if matches_chain(d, node, chains[i])? { return true }
+    }
+    false
+}
+
+/// `getElementsByTagName`: exact names, with HTML elements also found by the
+/// lowercase form.
+priv fn has_tag(d: echoscrape.html.Document, node: u32, name: str) -> bool {
+    if name == "*" { return true }
+    let n = node.to_u64()
+    let lower = std.text.ascii_lower_str(name)
+    if lower != name && d.nodes[n].ns == .Html { d.nodes[n].name == lower } else { d.nodes[n].name == name }
+}
+
+/// The first element below `root`, in document order, that any selector of the
+/// list matches. Every candidate is tried, so that a failure is never missed.
+priv fn first_match(d: echoscrape.html.Document, root: u32, selector: str) -> Option<u32> fails { BadSelector } {
+    let chains: Vec<Chain> = []
+    if !std.text.trim(selector).is_empty() { chains = compile_group(selector)? }
+    let found: Option<u32> = .None
+    if chains.is_empty() { return found }
+    let node = d.following(root, root)
+    while node != echoscrape.html.NONE {
+        if d.nodes[node.to_u64()].kind == .Element {
+            for i in 0..chains.len() {
+                if has_tag(d, node, chains[i].qname) && matches_chain(d, node, chains[i])? && found.is_none() {
+                    found = .Some(node)
+                }
+            }
+        }
+        node = d.following(node, root)
+    }
+    found
+}
+
+priv fn is_plain_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        if !is_word(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn has_class(d: echoscrape.html.Document, node: u32, class: str) -> bool {
+    let value = d.attr(node, "class") ?? ""
+    let s = std.bytes.of_str(value)
+    let from: u64 = 0
+    for i in 0..s.len() + 1 {
+        if i == s.len() || is_space(s[i]) {
+            if i > from && std.text.from_utf8_lossy(s[from..i]) == class { return true }
+            from = i + 1
+        }
+    }
+    false
+}
+
+/// `document.querySelector(selector)`.
+pub fn query_selector(d: echoscrape.html.Document, selector: str) -> Option<u32> fails { BadSelector } {
+    let root = echoscrape.html.DOCUMENT
+    // Domino answers `.name` and `name` without its selector engine.
+    let name = ""
+    let by_class = false
+    if selector.len() > 1 && selector.byte(0) == '.' {
+        name = selector[1..selector.len()].clone()
+        by_class = true
+    } else {
+        name = selector.clone()
+    }
+    if is_plain_name(name) {
+        let node = d.following(root, root)
+        while node != echoscrape.html.NONE {
+            if d.nodes[node.to_u64()].kind == .Element {
+                let found = if by_class { has_class(d, node, name) } else { has_tag(d, node, name) }
+                if found { return .Some(node) }
+            }
+            node = d.following(node, root)
+        }
+        return .None
+    }
+    first_match(d, root, selector)?
+}

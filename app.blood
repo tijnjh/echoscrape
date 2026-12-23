@@ -1,0 +1,302 @@
+/// The routes, answering as the Hono app did: CORS for any origin, `HEAD` like
+/// `GET`, plain text 404 and 500.
+namespace echoscrape
+
+pub struct Request {
+    pub method: str,
+    /// The request target as sent, such as `/text/bun.com?selector=h1`.
+    pub target: str,
+    pub host: str,
+    /// `Access-Control-Request-Headers`, sent with a preflight.
+    pub requested_headers: Option<str> = .None,
+}
+
+pub struct Response {
+    pub status: u16,
+    pub content_type: str = "",
+    /// Further header lines, each ending in CRLF.
+    pub headers: Vec<u8> = [],
+    pub body: Vec<u8> = [],
+    /// Whether to allow other origins to read it.
+    pub cors: bool = true,
+}
+
+priv const TEXT: str = "text/plain; charset=UTF-8"
+priv const JSON: str = "application/json"
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str(text)
+    out
+}
+
+priv fn reply(status: u16, content_type: str, body: str) -> Response {
+    Response { status, content_type: content_type.clone(), body: bytes_of(body) }
+}
+
+priv fn not_found() -> Response { reply(404, TEXT, "404 Not Found") }
+
+/// The methods Node's HTTP parser knows; any other makes a request malformed.
+priv const METHODS: [str; 35] = [
+    "DELETE", "GET", "HEAD", "POST", "PUT", "CONNECT", "OPTIONS", "TRACE", "COPY", "LOCK", "MKCOL", "MOVE",
+    "PROPFIND", "PROPPATCH", "SEARCH", "UNLOCK", "BIND", "REBIND", "UNBIND", "ACL", "REPORT", "MKACTIVITY",
+    "CHECKOUT", "MERGE", "M-SEARCH", "NOTIFY", "SUBSCRIBE", "UNSUBSCRIBE", "PATCH", "PURGE", "MKCALENDAR", "LINK",
+    "UNLINK", "SOURCE", "QUERY",
+]
+
+priv fn known_method(method: str) -> bool {
+    for i in 0..METHODS.len() {
+        if METHODS[i] == method { return true }
+    }
+    false
+}
+
+/// A request target is printable ASCII.
+priv fn valid_target(target: str) -> bool {
+    for i in 0..target.len() {
+        let c = target.byte(i)
+        if c <= ' ' || c >= 127 { return false }
+    }
+    true
+}
+
+priv fn spans_lines(text: str) -> bool {
+    std.text.contains(text, "\n") || std.text.contains(text, "\r") || std.text.contains(text, "\u{2028}")
+        || std.text.contains(text, "\u{2029}")
+}
+
+/// Answers a request. `.None` means the request itself is malformed.
+pub fn respond(request: Request) -> Option<Response> needs { http.Client, std.sys.Stdio } {
+    let absolute = std.text.starts_with(request.target, "http://") || std.text.starts_with(request.target, "https://")
+    let asterisk = request.target == "*"
+    if !known_method(request.method) || !valid_target(request.target) || !valid_host(request.host) { return .None }
+    if !absolute && !asterisk && !std.text.starts_with(request.target, "/") { return .None }
+
+    let address = if absolute {
+        request.target.clone()
+    } else if asterisk {
+        "http://${request.host}/"
+    } else {
+        "http://${request.host}${request.target}"
+    }
+    try {
+        let parsed = url.parse(address)?
+        // Hono's `*` and `.+` patterns stop at a line break, so such a path
+        // reaches neither the CORS middleware nor a route.
+        if spans_lines(url.decode(parsed.path, true)) {
+            let response = not_found()
+            response.cors = false
+            return .Some(response)
+        }
+        if request.method == "OPTIONS" { return .Some(preflight(request)) }
+        if request.method != "GET" && request.method != "HEAD" { return .Some(not_found()) }
+        try {
+            .Some(route(parsed)?)
+        } catch {
+            Failed { reason } => {
+                warn("Error: $reason")
+                .Some(reply(500, TEXT, "Internal Server Error"))
+            },
+        }
+    } catch {
+        url.BadUrl {} => .None,
+    }
+}
+
+priv fn valid_host(host: str) -> bool {
+    if host.is_empty() { return false }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if c <= ' ' || c == '/' || c == '\\' || c == '?' || c == '#' || c == '@' { return false }
+    }
+    true
+}
+
+priv fn preflight(request: Request) -> Response {
+    let headers: Vec<u8> = []
+    headers.push_str("access-control-allow-methods: GET,HEAD,PUT,POST,DELETE,PATCH,QUERY\r\n")
+    if request.requested_headers is .Some(requested) {
+        if !requested.is_empty() {
+            let names = std.text.split(requested, ",")
+            headers.push_str("access-control-allow-headers: ")
+            for i in 0..names.len() {
+                if i > 0 { headers.push_str(",") }
+                headers.push_str(std.text.trim(names[i]))
+            }
+            headers.push_str("\r\nvary: Access-Control-Request-Headers\r\n")
+        }
+    }
+    Response { status: 204, headers }
+}
+
+/// The parameter after `prefix`, when the path has one.
+priv fn parameter(path: str, prefix: str) -> Option<str> {
+    if path.len() <= prefix.len() || !std.text.starts_with(path, prefix) { return .None }
+    .Some(url.decode(path[prefix.len()..path.len()].clone(), false))
+}
+
+priv fn route(request: url.Url) -> Response needs { http.Client, std.sys.Stdio } fails { Failed } {
+    let path = url.decode(request.path, true)
+    if path == "/" { return index("http://${request.host_port()}") }
+    if parameter(path, "/metadata/") is .Some(site) { return metadata(site)? }
+    if parameter(path, "/favicon/") is .Some(site) { return favicon(site)? }
+    if parameter(path, "/text/") is .Some(site) {
+        return text(site, request.query)?
+    }
+    not_found()
+}
+
+priv fn index(address: str) -> Response {
+    let example_metadata = ""
+    jsonout.push_string(mut example_metadata, "$address/metadata/react.dev")
+    let example_favicon = ""
+    jsonout.push_string(mut example_favicon, "$address/favicon/vite.dev")
+    let example_text = ""
+    jsonout.push_string(mut example_text, "$address/text/bun.com?selector=h1")
+
+    let out = "{\"name\":\"echoscrape\","
+    out.push("\"about\":\"minimal api for scraping metadata, favicon, and text from public sites\",")
+    out.push("\"repo\":\"https://github.com/tijnjh/echoscrape\",\"license\":\"AGPL-3.0\",\"endpoints\":{")
+    out.push("\"metadata\":{\"GET\":\"/metadata/{host}\",")
+    out.push("\"note\":\"returns site metadata (title, description, og, twitter, oembed, etc)\",")
+    out.push("\"example\":")
+    out.push(example_metadata)
+    out.push("},\"favicon\":{\"GET\":\"/favicon/{host}\",\"note\":\"redirects to site favicon if found\",\"example\":")
+    out.push(example_favicon)
+    out.push("},\"text\":{\"GET\":\"/text/{host}?selector={css_selector}\",")
+    out.push("\"note\":\"returns textContent of first matching element\",\"example\":")
+    out.push(example_text)
+    out.push("}}}")
+    reply(200, JSON, out)
+}
+
+/// Writes `"name":` into an object being built, after a comma if one is needed.
+priv fn key(mut out: str, name: str) {
+    if !std.text.ends_with(out, "{") { out.push(",") }
+    jsonout.push_string(mut out, name)
+    out.push(":")
+}
+
+priv fn field(mut out: str, name: str, value: Option<str>) {
+    if value is .Some(text) {
+        key(mut out, name)
+        jsonout.push_string(mut out, text)
+    }
+}
+
+/// An object of the named `<meta>` contents, left out unless one is non-empty.
+priv fn group(
+    mut out: str,
+    page: Page,
+    name: str,
+    attribute: str,
+    prefix: str,
+    properties: Vec<str>,
+) needs { std.sys.Stdio } fails { Failed } {
+    let members = "{"
+    let filled = false
+    for i in 0..properties.len() {
+        let property = properties[i].clone()
+        let value = page.attribute("meta[$attribute=\"$prefix:$property\"]", "content")?
+        if value is .Some(content) {
+            if !content.is_empty() { filled = true }
+            field(mut members, property.replace(":", "_"), .Some(content.clone()))
+        }
+    }
+    if filled {
+        key(mut out, name)
+        out.push(members)
+        out.push("}")
+    }
+}
+
+priv fn metadata(site: str) -> Response needs { http.Client, std.sys.Stdio } fails { Failed } {
+    let page = load(site)?
+    let icon = page.favicon()?
+    let oembed = page.oembed()?
+
+    let out = "{"
+    if page.find("title")? is .Some(node) {
+        field(mut out, "title", .Some(page.doc.text_content(node)))
+    }
+    field(mut out, "description", page.attribute("meta[name=\"description\"]", "content")?)
+    field(mut out, "favicon", icon)
+    field(mut out, "theme_color", page.attribute("meta[name=\"theme-color\"]", "content")?)
+    group(mut out, page, "og", "property", "og", [
+        "title", "description", "image", "image:alt", "image:width", "image:height", "url", "type", "site_name",
+    ])?
+    group(mut out, page, "twitter", "name", "twitter", ["title", "description", "image", "site", "card"])?
+    if oembed is .Some(value) {
+        if jsonout.is_reportable(value) {
+            key(mut out, "oembed")
+            jsonout.push_value(mut out, value)
+        }
+    }
+    out.push("}")
+    reply(200, JSON, out)
+}
+
+/// The bytes of a `Location` header. Text within Latin-1 is sent as such and
+/// anything wider is percent-encoded; control characters cannot be sent.
+pub fn location_bytes(target: str) -> Vec<u8> fails { Failed } {
+    let out: Vec<u8> = []
+    let raw = std.bytes.of_str(target)
+    let wide = false
+    for i in 0..raw.len() {
+        if raw[i] >= 0xC4 { wide = true }
+    }
+    if wide {
+        out.push_str(url.encode_uri(target))
+    } else {
+        let i: u64 = 0
+        while i < raw.len() {
+            if raw[i] >= 0xC2 && i + 1 < raw.len() {
+                out.push_byte(((raw[i] & 0x03) << 6) | (raw[i + 1] & 0x3F))
+                i += 2
+            } else {
+                out.push_byte(raw[i])
+                i += 1
+            }
+        }
+    }
+    let from: u64 = 0
+    let to = out.len()
+    while from < to && is_header_space(out[from]) { from += 1 }
+    while to > from && is_header_space(out[to - 1]) { to -= 1 }
+    let trimmed: Vec<u8> = []
+    for i in from..to {
+        let c = out[i]
+        if (c < ' ' && c != '\t') || c == 127 { fail Failed { reason: "invalid character in Location" } }
+        trimmed.push(c)
+    }
+    trimmed
+}
+
+priv fn is_header_space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+priv fn favicon(site: str) -> Response needs { http.Client, std.sys.Stdio } fails { Failed } {
+    let page = load(site)?
+    let icon = page.favicon()? ?? ""
+    if icon.is_empty() { return reply(404, JSON, "\"no favicon found\"") }
+    let headers: Vec<u8> = []
+    headers.push_str("location: ")
+    let location = location_bytes(icon)?
+    for i in 0..location.len() {
+        headers.push(location[i])
+    }
+    headers.push_str("\r\n")
+    Response { status: 302, headers }
+}
+
+priv fn text(site: str, query: Option<str>) -> Response needs { http.Client, std.sys.Stdio } fails { Failed } {
+    let page = load(site)?
+    let selector = ""
+    if url.query_param(query ?? "", "selector") is .Some(value) {
+        selector = value
+    } else {
+        fail Failed { reason: "missing selector" }
+    }
+    let content = if page.find(selector)? is .Some(node) { page.doc.text_content(node) } else { "" }
+    if content.is_empty() { return reply(404, TEXT, "no element found for selector") }
+    reply(200, TEXT, content)
+}

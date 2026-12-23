@@ -1,1 +1,9 @@
-node_modules
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/echoscrape

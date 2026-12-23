@@ -1,0 +1,150 @@
+/// A document as an arena of nodes linked by index. Index 0 is the document.
+namespace echoscrape.html
+
+pub const NONE: u32 = 0xFFFF_FFFF
+pub const DOCUMENT: u32 = 0
+
+@derive(Copy, Eq)
+pub enum Ns { Html, Svg, MathMl }
+
+@derive(Copy, Eq)
+pub enum Kind { Document, Element, Text, Comment, Doctype, Fragment }
+
+pub struct Attr {
+    pub name: str,
+    pub value: str,
+}
+
+pub struct Node {
+    pub kind: Kind,
+    pub ns: Ns = .Html,
+    /// Tag name of an element.
+    pub name: str = "",
+    /// Characters of a text or comment node.
+    pub data: str = "",
+    pub attrs: Vec<Attr> = [],
+    pub parent: u32 = NONE,
+    pub first: u32 = NONE,
+    pub last: u32 = NONE,
+    pub prev: u32 = NONE,
+    pub next: u32 = NONE,
+    /// The fragment holding a `<template>`'s content; selectors never enter it.
+    pub content: u32 = NONE,
+}
+
+pub struct Document {
+    pub nodes: Vec<Node>,
+}
+
+pub fn Document.new() -> Document {
+    let nodes: Vec<Node> = []
+    nodes.push(Node { kind: .Document })
+    Document { nodes }
+}
+
+pub fn Document.add(mut d: Document, move node: Node) -> u32 {
+    let id = d.nodes.len().to_u32()
+    d.nodes.push(node)
+    id
+}
+
+/// Links `node` under `parent`, before `before` or last when `before` is `NONE`.
+pub fn Document.insert(mut d: Document, parent: u32, before: u32, node: u32) {
+    d.detach(node)
+    let p = parent.to_u64()
+    let n = node.to_u64()
+    d.nodes[n].parent = parent
+    if before == NONE {
+        let tail = d.nodes[p].last
+        d.nodes[n].prev = tail
+        if tail == NONE {
+            d.nodes[p].first = node
+        } else {
+            d.nodes[tail.to_u64()].next = node
+        }
+        d.nodes[p].last = node
+    } else {
+        let b = before.to_u64()
+        let prior = d.nodes[b].prev
+        d.nodes[n].prev = prior
+        d.nodes[n].next = before
+        d.nodes[b].prev = node
+        if prior == NONE {
+            d.nodes[p].first = node
+        } else {
+            d.nodes[prior.to_u64()].next = node
+        }
+    }
+}
+
+pub fn Document.detach(mut d: Document, node: u32) {
+    let n = node.to_u64()
+    let parent = d.nodes[n].parent
+    if parent == NONE { return }
+    let p = parent.to_u64()
+    let prior = d.nodes[n].prev
+    let after = d.nodes[n].next
+    if prior == NONE {
+        d.nodes[p].first = after
+    } else {
+        d.nodes[prior.to_u64()].next = after
+    }
+    if after == NONE {
+        d.nodes[p].last = prior
+    } else {
+        d.nodes[after.to_u64()].prev = prior
+    }
+    d.nodes[n].parent = NONE
+    d.nodes[n].prev = NONE
+    d.nodes[n].next = NONE
+}
+
+pub fn Document.parent(d: Document, node: u32) -> u32 { d.nodes[node.to_u64()].parent }
+
+pub fn Document.is_element(d: Document, node: u32) -> bool {
+    node != NONE && d.nodes[node.to_u64()].kind == .Element
+}
+
+/// The element's attribute called exactly `name`.
+pub fn Document.attr(d: Document, node: u32, name: str) -> Option<str> {
+    let n = node.to_u64()
+    for i in 0..d.nodes[n].attrs.len() {
+        if d.nodes[n].attrs[i].name == name {
+            return .Some(d.nodes[n].attrs[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// The node after `node` in document order, staying inside `root`.
+pub fn Document.following(d: Document, node: u32, root: u32) -> u32 {
+    if d.nodes[node.to_u64()].first != NONE { return d.nodes[node.to_u64()].first }
+    let at = node
+    while at != root && at != NONE {
+        if d.nodes[at.to_u64()].next != NONE { return d.nodes[at.to_u64()].next }
+        at = d.nodes[at.to_u64()].parent
+    }
+    NONE
+}
+
+/// The elements below `root` in document order.
+pub fn Document.elements(d: Document, root: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let at = d.following(root, root)
+    while at != NONE {
+        if d.nodes[at.to_u64()].kind == .Element { out.push(at) }
+        at = d.following(at, root)
+    }
+    out
+}
+
+/// `node.textContent`.
+pub fn Document.text_content(d: Document, node: u32) -> str {
+    let out = std.bytes.Bytes.new()
+    let at = d.following(node, node)
+    while at != NONE {
+        if d.nodes[at.to_u64()].kind == .Text { out.push_str(d.nodes[at.to_u64()].data) }
+        at = d.following(at, node)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

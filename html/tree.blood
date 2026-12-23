@@ -1,0 +1,1893 @@
+/// HTML tree construction, following the parsing algorithm in the HTML standard.
+/// Scripting counts as enabled, so `<noscript>` holds text.
+namespace echoscrape.html
+
+@derive(Copy, Eq)
+priv enum Mode {
+    Initial, BeforeHtml, BeforeHead, InHead, AfterHead, InBody, Text, InTable, InCaption, InColumnGroup,
+    InTableBody, InRow, InCell, InSelect, InSelectInTable, InTemplate, AfterBody, InFrameset, AfterFrameset,
+    AfterAfterBody, AfterAfterFrameset,
+}
+
+@derive(Copy, Eq)
+priv enum Scope { Default, ListItem, Button, Table, Select }
+
+/// Where the next node goes: under `parent`, before `before` or last.
+priv struct Place {
+    parent: u32,
+    before: u32,
+}
+
+priv struct Builder {
+    doc: Document,
+    tok: Tokenizer,
+    /// The stack of open elements, bottom first.
+    open: Vec<u32> = [],
+    /// Active formatting elements; `NONE` is a marker.
+    formatting: Vec<u32> = [],
+    templates: Vec<Mode> = [],
+    mode: Mode = .Initial,
+    original: Mode = .Initial,
+    head: u32 = NONE,
+    form: u32 = NONE,
+    frameset_ok: bool = true,
+    foster: bool = false,
+    quirks: bool = false,
+    skip_newline: bool = false,
+}
+
+pub fn parse(input: str) -> Document {
+    let b = Builder { doc: Document.new(), tok: Tokenizer.new(input) }
+    loop {
+        let token = b.tok.next()
+        if b.skip_newline {
+            b.skip_newline = false
+            if token.kind == .Chars && !token.data.is_empty() && token.data.byte(0) == '\n' {
+                let rest = token.data[1..token.data.len()].clone()
+                token.data = rest
+                if token.data.is_empty() { continue }
+            }
+        }
+        let at_end = token.kind == .Eof
+        while b.step(mut token) {}
+        if at_end { break }
+        b.tok.cdata_ok = !b.open.is_empty() && b.doc.nodes[b.current().to_u64()].ns != .Html
+    }
+    let Builder { doc, .. } = b
+    doc
+}
+
+priv fn space_byte(c: u8) -> bool { c == ' ' || c == '\n' || c == '\t' || c == 12 || c == '\r' }
+
+priv fn all_space(s: str) -> bool {
+    for i in 0..s.len() {
+        if !space_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+/// Removes and returns the whitespace at the front of a character token.
+priv fn take_space(mut t: Token) -> str {
+    let n: u64 = 0
+    while n < t.data.len() && space_byte(t.data.byte(n)) { n += 1 }
+    let space = t.data[0..n].clone()
+    let rest = t.data[n..t.data.len()].clone()
+    t.data = rest
+    space
+}
+
+priv fn copy_attrs(attrs: Vec<Attr>) -> Vec<Attr> {
+    let out: Vec<Attr> = []
+    for i in 0..attrs.len() {
+        out.push(Attr { name: attrs[i].name.clone(), value: attrs[i].value.clone() })
+    }
+    out
+}
+
+priv fn has_attr(attrs: Vec<Attr>, name: str) -> bool {
+    for i in 0..attrs.len() {
+        if attrs[i].name == name { return true }
+    }
+    false
+}
+
+priv fn position(list: Vec<u32>, x: u32) -> Option<u64> {
+    let i = list.len()
+    while i > 0 {
+        i -= 1
+        if list[i] == x { return .Some(i) }
+    }
+    .None
+}
+
+priv fn is_heading(name: str) -> bool {
+    match name {
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => true,
+        _ => false,
+    }
+}
+
+priv fn is_implied(name: str) -> bool {
+    match name {
+        "dd" | "dt" | "li" | "optgroup" | "option" | "p" | "rb" | "rp" | "rt" | "rtc" => true,
+        _ => false,
+    }
+}
+
+priv fn is_formatting(name: str) -> bool {
+    match name {
+        "a" | "b" | "big" | "code" | "em" | "font" | "i" | "nobr" | "s" | "small" | "strike" | "strong" | "tt" | "u" => true,
+        _ => false,
+    }
+}
+
+priv fn is_special_html(name: str) -> bool {
+    match name {
+        "address" | "applet" | "area" | "article" | "aside" | "base" | "basefont" | "bgsound" | "blockquote" | "body"
+        | "br" | "button" | "caption" | "center" | "col" | "colgroup" | "dd" | "details" | "dir" | "div" | "dl" | "dt"
+        | "embed" | "fieldset" | "figcaption" | "figure" | "footer" | "form" | "frame" | "frameset" | "h1" | "h2" | "h3"
+        | "h4" | "h5" | "h6" | "head" | "header" | "hgroup" | "hr" | "html" | "iframe" | "img" | "input" | "keygen"
+        | "li" | "link" | "listing" | "main" | "marquee" | "menu" | "menuitem" | "meta" | "nav" | "noembed" | "noframes"
+        | "noscript" | "object" | "ol" | "p" | "param" | "plaintext" | "pre" | "script" | "section" | "select"
+        | "source" | "style" | "summary" | "table" | "tbody" | "td" | "template" | "textarea" | "tfoot" | "th" | "thead"
+        | "title" | "tr" | "track" | "ul" | "wbr" | "xmp" => true,
+        _ => false,
+    }
+}
+
+priv fn is_breakout(name: str) -> bool {
+    match name {
+        "b" | "big" | "blockquote" | "body" | "br" | "center" | "code" | "dd" | "div" | "dl" | "dt" | "em" | "embed"
+        | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "head" | "hr" | "i" | "img" | "li" | "listing" | "menu" | "meta"
+        | "nobr" | "ol" | "p" | "pre" | "ruby" | "s" | "small" | "span" | "strong" | "strike" | "sub" | "sup"
+        | "table" | "tt" | "u" | "ul" | "var" => true,
+        _ => false,
+    }
+}
+
+priv fn svg_tag(name: str) -> str {
+    match name {
+        "altglyph" => "altGlyph", "altglyphdef" => "altGlyphDef", "altglyphitem" => "altGlyphItem",
+        "animatecolor" => "animateColor", "animatemotion" => "animateMotion",
+        "animatetransform" => "animateTransform", "clippath" => "clipPath", "feblend" => "feBlend",
+        "fecolormatrix" => "feColorMatrix", "fecomponenttransfer" => "feComponentTransfer",
+        "fecomposite" => "feComposite", "feconvolvematrix" => "feConvolveMatrix",
+        "fediffuselighting" => "feDiffuseLighting", "fedisplacementmap" => "feDisplacementMap",
+        "fedistantlight" => "feDistantLight", "fedropshadow" => "feDropShadow", "feflood" => "feFlood",
+        "fefunca" => "feFuncA", "fefuncb" => "feFuncB", "fefuncg" => "feFuncG", "fefuncr" => "feFuncR",
+        "fegaussianblur" => "feGaussianBlur", "feimage" => "feImage", "femerge" => "feMerge",
+        "femergenode" => "feMergeNode", "femorphology" => "feMorphology", "feoffset" => "feOffset",
+        "fepointlight" => "fePointLight", "fespecularlighting" => "feSpecularLighting",
+        "fespotlight" => "feSpotLight", "fetile" => "feTile", "feturbulence" => "feTurbulence",
+        "foreignobject" => "foreignObject", "glyphref" => "glyphRef", "lineargradient" => "linearGradient",
+        "radialgradient" => "radialGradient", "textpath" => "textPath",
+        _ => name.clone(),
+    }
+}
+
+priv fn svg_attribute(name: str) -> str {
+    match name {
+        "attributename" => "attributeName", "attributetype" => "attributeType", "basefrequency" => "baseFrequency",
+        "baseprofile" => "baseProfile", "calcmode" => "calcMode", "clippathunits" => "clipPathUnits",
+        "diffuseconstant" => "diffuseConstant", "edgemode" => "edgeMode", "filterunits" => "filterUnits",
+        "glyphref" => "glyphRef", "gradienttransform" => "gradientTransform", "gradientunits" => "gradientUnits",
+        "kernelmatrix" => "kernelMatrix", "kernelunitlength" => "kernelUnitLength", "keypoints" => "keyPoints",
+        "keysplines" => "keySplines", "keytimes" => "keyTimes", "lengthadjust" => "lengthAdjust",
+        "limitingconeangle" => "limitingConeAngle", "markerheight" => "markerHeight", "markerunits" => "markerUnits",
+        "markerwidth" => "markerWidth", "maskcontentunits" => "maskContentUnits", "maskunits" => "maskUnits",
+        "numoctaves" => "numOctaves", "pathlength" => "pathLength", "patterncontentunits" => "patternContentUnits",
+        "patterntransform" => "patternTransform", "patternunits" => "patternUnits", "pointsatx" => "pointsAtX",
+        "pointsaty" => "pointsAtY", "pointsatz" => "pointsAtZ", "preservealpha" => "preserveAlpha",
+        "preserveaspectratio" => "preserveAspectRatio", "primitiveunits" => "primitiveUnits", "refx" => "refX",
+        "refy" => "refY", "repeatcount" => "repeatCount", "repeatdur" => "repeatDur",
+        "requiredextensions" => "requiredExtensions", "requiredfeatures" => "requiredFeatures",
+        "specularconstant" => "specularConstant", "specularexponent" => "specularExponent",
+        "spreadmethod" => "spreadMethod", "startoffset" => "startOffset", "stddeviation" => "stdDeviation",
+        "stitchtiles" => "stitchTiles", "surfacescale" => "surfaceScale", "systemlanguage" => "systemLanguage",
+        "tablevalues" => "tableValues", "targetx" => "targetX", "targety" => "targetY", "textlength" => "textLength",
+        "viewbox" => "viewBox", "viewtarget" => "viewTarget", "xchannelselector" => "xChannelSelector",
+        "ychannelselector" => "yChannelSelector", "zoomandpan" => "zoomAndPan",
+        _ => name.clone(),
+    }
+}
+
+// Looking at the stack.
+
+priv fn Builder.current(b: Builder) -> u32 {
+    if b.open.is_empty() { DOCUMENT } else { b.open[b.open.len() - 1] }
+}
+
+priv fn Builder.name_of(b: Builder, id: u32) -> str { b.doc.nodes[id.to_u64()].name.clone() }
+
+priv fn Builder.ns_of(b: Builder, id: u32) -> Ns { b.doc.nodes[id.to_u64()].ns }
+
+priv fn Builder.is_html(b: Builder, id: u32, name: str) -> bool {
+    if id == NONE { return false }
+    let n = id.to_u64()
+    b.doc.nodes[n].kind == .Element && b.doc.nodes[n].ns == .Html && b.doc.nodes[n].name == name
+}
+
+priv fn Builder.current_is(b: Builder, name: str) -> bool { b.is_html(b.current(), name) }
+
+/// The current node's name when it is an HTML element, else "".
+priv fn Builder.current_name(b: Builder) -> str {
+    let id = b.current()
+    if b.doc.nodes[id.to_u64()].ns == .Html { b.name_of(id) } else { "" }
+}
+
+priv fn Builder.is_special(b: Builder, id: u32) -> bool {
+    let name = b.name_of(id)
+    match b.ns_of(id) {
+        .Html => is_special_html(name),
+        .MathMl => match name {
+            "mi" | "mo" | "mn" | "ms" | "mtext" | "annotation-xml" => true,
+            _ => false,
+        },
+        .Svg => match name {
+            "foreignObject" | "desc" | "title" => true,
+            _ => false,
+        },
+    }
+}
+
+priv fn Builder.is_boundary(b: Builder, id: u32, scope: Scope) -> bool {
+    let name = b.name_of(id)
+    let ns = b.ns_of(id)
+    if scope == .Select {
+        return !(ns == .Html && (name == "optgroup" || name == "option"))
+    }
+    if ns == .Html && scope == .Table {
+        return name == "html" || name == "table" || name == "template"
+    }
+    if scope == .Table { return false }
+    if ns == .MathMl {
+        return match name {
+            "mi" | "mo" | "mn" | "ms" | "mtext" | "annotation-xml" => true,
+            _ => false,
+        }
+    }
+    if ns == .Svg {
+        return match name {
+            "foreignObject" | "desc" | "title" => true,
+            _ => false,
+        }
+    }
+    match name {
+        "applet" | "caption" | "html" | "table" | "td" | "th" | "marquee" | "object" | "template" => true,
+        "ol" | "ul" => scope == .ListItem,
+        "button" => scope == .Button,
+        _ => false,
+    }
+}
+
+priv fn Builder.in_scope(b: Builder, name: str, scope: Scope) -> bool {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        let id = b.open[i]
+        if b.is_html(id, name) { return true }
+        if b.is_boundary(id, scope) { return false }
+    }
+    false
+}
+
+priv fn Builder.node_in_scope(b: Builder, node: u32) -> bool {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        let id = b.open[i]
+        if id == node { return true }
+        if b.is_boundary(id, .Default) { return false }
+    }
+    false
+}
+
+priv fn Builder.heading_in_scope(b: Builder) -> bool {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        let id = b.open[i]
+        if b.ns_of(id) == .Html && is_heading(b.name_of(id)) { return true }
+        if b.is_boundary(id, .Default) { return false }
+    }
+    false
+}
+
+/// The stack index of the topmost HTML element called `name`.
+priv fn Builder.last_open(b: Builder, name: str) -> Option<u64> {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        if b.is_html(b.open[i], name) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Builder.has_template(b: Builder) -> bool { b.last_open("template").is_some() }
+
+// Changing the stack.
+
+priv fn Builder.pop(mut b: Builder) {
+    let _ = b.open.try_pop()
+}
+
+/// Pops through the topmost HTML element called `name`.
+priv fn Builder.pop_until(mut b: Builder, name: str) {
+    while !b.open.is_empty() {
+        let found = b.current_is(name)
+        b.pop()
+        if found { return }
+    }
+}
+
+priv fn Builder.pop_until_cell(mut b: Builder) {
+    while !b.open.is_empty() {
+        let found = b.current_is("td") || b.current_is("th")
+        b.pop()
+        if found { return }
+    }
+}
+
+priv fn Builder.pop_until_heading(mut b: Builder) {
+    while !b.open.is_empty() {
+        let found = is_heading(b.current_name())
+        b.pop()
+        if found { return }
+    }
+}
+
+priv fn Builder.remove_open(mut b: Builder, node: u32) {
+    if position(b.open, node) is .Some(i) {
+        let _ = b.open.try_remove(i)
+    }
+}
+
+priv fn Builder.implied_end_tags(mut b: Builder, except: str) {
+    loop {
+        let name = b.current_name()
+        if !is_implied(name) || name == except { return }
+        b.pop()
+    }
+}
+
+priv fn Builder.all_implied_end_tags(mut b: Builder) {
+    loop {
+        match b.current_name() {
+            "caption" | "colgroup" | "dd" | "dt" | "li" | "optgroup" | "option" | "p" | "rb" | "rp" | "rt" | "rtc"
+            | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => b.pop(),
+            _ => return,
+        }
+    }
+}
+
+priv fn Builder.close_p(mut b: Builder) {
+    b.implied_end_tags("p")
+    b.pop_until("p")
+}
+
+priv fn Builder.close_p_in_button_scope(mut b: Builder) {
+    if b.in_scope("p", .Button) { b.close_p() }
+}
+
+priv fn Builder.clear_to_table(mut b: Builder) {
+    while !(b.current_is("table") || b.current_is("template") || b.current_is("html")) && !b.open.is_empty() { b.pop() }
+}
+
+priv fn Builder.clear_to_table_body(mut b: Builder) {
+    loop {
+        match b.current_name() {
+            "tbody" | "tfoot" | "thead" | "template" | "html" => return,
+            _ => b.pop(),
+        }
+        if b.open.is_empty() { return }
+    }
+}
+
+priv fn Builder.clear_to_row(mut b: Builder) {
+    loop {
+        match b.current_name() {
+            "tr" | "template" | "html" => return,
+            _ => b.pop(),
+        }
+        if b.open.is_empty() { return }
+    }
+}
+
+// Inserting nodes.
+
+priv fn Builder.place(b: Builder, override_target: u32) -> Place {
+    let target = if override_target != NONE { override_target } else { b.current() }
+    let parent = target
+    let before = NONE
+    let table_part = match if b.ns_of(target) == .Html { b.name_of(target) } else { "" } {
+        "table" | "tbody" | "tfoot" | "thead" | "tr" => true,
+        _ => false,
+    }
+    if b.foster && table_part {
+        let table = b.last_open("table")
+        let template = b.last_open("template")
+        let use_template = match template {
+            .Some(at) => match table {
+                .Some(table_at) => at > table_at,
+                .None => true,
+            },
+            .None => false,
+        }
+        if use_template {
+            parent = b.open[template ?? 0]
+        } else if table is .Some(at) {
+            let node = b.open[at]
+            let above = b.doc.parent(node)
+            if above != NONE {
+                parent = above
+                before = node
+            } else {
+                parent = b.open[at - 1]
+            }
+        } else {
+            parent = b.open[0]
+        }
+    }
+    if b.is_html(parent, "template") {
+        parent = b.doc.nodes[parent.to_u64()].content
+        before = NONE
+    }
+    Place { parent, before }
+}
+
+priv fn Builder.create(mut b: Builder, ns: Ns, move name: str, move attrs: Vec<Attr>) -> u32 {
+    let template = ns == .Html && name == "template"
+    let id = b.doc.add(Node { kind: .Element, ns, name, attrs })
+    if template {
+        let content = b.doc.add(Node { kind: .Fragment })
+        b.doc.nodes[id.to_u64()].content = content
+    }
+    id
+}
+
+/// Creates an element at the appropriate place and pushes it.
+priv fn Builder.insert_element(mut b: Builder, ns: Ns, move name: str, move attrs: Vec<Attr>) -> u32 {
+    let at = b.place(NONE)
+    let id = b.create(ns, move name, move attrs)
+    b.doc.insert(at.parent, at.before, id)
+    b.open.push(id)
+    id
+}
+
+priv fn Builder.insert_tag(mut b: Builder, t: Token) -> u32 {
+    b.insert_element(.Html, t.name.clone(), copy_attrs(t.attrs))
+}
+
+priv fn Builder.insert_phantom(mut b: Builder, move name: str) -> u32 {
+    b.insert_element(.Html, move name, [])
+}
+
+priv fn Builder.insert_void(mut b: Builder, t: Token) {
+    let _ = b.insert_tag(t)
+    b.pop()
+}
+
+priv fn Builder.insert_text(mut b: Builder, text: str) {
+    if text.is_empty() { return }
+    let at = b.place(NONE)
+    if at.parent == DOCUMENT { return }
+    let p = at.parent.to_u64()
+    let previous = if at.before == NONE { b.doc.nodes[p].last } else { b.doc.nodes[at.before.to_u64()].prev }
+    if previous != NONE && b.doc.nodes[previous.to_u64()].kind == .Text {
+        std.text.push(mut b.doc.nodes[previous.to_u64()].data, text)
+        return
+    }
+    let id = b.doc.add(Node { kind: .Text, data: text.clone() })
+    b.doc.insert(at.parent, at.before, id)
+}
+
+priv fn Builder.comment_in(mut b: Builder, parent: u32) {
+    let id = b.doc.add(Node { kind: .Comment })
+    b.doc.insert(parent, NONE, id)
+}
+
+priv fn Builder.insert_comment(mut b: Builder) {
+    let at = b.place(NONE)
+    let id = b.doc.add(Node { kind: .Comment })
+    b.doc.insert(at.parent, at.before, id)
+}
+
+/// Gives `target` the token's attributes that it does not have yet.
+priv fn Builder.merge_attrs(mut b: Builder, target: u32, t: Token) {
+    let n = target.to_u64()
+    for i in 0..t.attrs.len() {
+        if !has_attr(b.doc.nodes[n].attrs, t.attrs[i].name) {
+            b.doc.nodes[n].attrs.push(Attr { name: t.attrs[i].name.clone(), value: t.attrs[i].value.clone() })
+        }
+    }
+}
+
+priv fn Builder.raw_element(mut b: Builder, t: Token, state: State) {
+    let _ = b.insert_tag(t)
+    b.tok.state = state
+    b.tok.raw_tag = if t.self_closing { b.tok.last_start.clone() } else { t.name.clone() }
+    b.original = b.mode
+    b.mode = .Text
+}
+
+// Active formatting elements.
+
+priv fn Builder.copy_element(mut b: Builder, source: u32) -> u32 {
+    let n = source.to_u64()
+    let name = b.doc.nodes[n].name.clone()
+    let attrs = copy_attrs(b.doc.nodes[n].attrs)
+    b.create(.Html, move name, move attrs)
+}
+
+priv fn same_attrs(a: Vec<Attr>, c: Vec<Attr>) -> bool {
+    if a.len() != c.len() { return false }
+    for i in 0..a.len() {
+        let found = false
+        for k in 0..c.len() {
+            if a[i].name == c[k].name && a[i].value == c[k].value { found = true }
+        }
+        if !found { return false }
+    }
+    true
+}
+
+priv fn Builder.push_formatting(mut b: Builder, node: u32) {
+    let n = node.to_u64()
+    let same: u32 = 0
+    let earliest: u64 = 0
+    let i = b.formatting.len()
+    while i > 0 {
+        i -= 1
+        if b.formatting[i] == NONE { break }
+        let m = b.formatting[i].to_u64()
+        if b.doc.nodes[m].name == b.doc.nodes[n].name && same_attrs(b.doc.nodes[m].attrs, b.doc.nodes[n].attrs) {
+            same += 1
+            earliest = i
+        }
+    }
+    if same >= 3 {
+        let _ = b.formatting.try_remove(earliest)
+    }
+    b.formatting.push(node)
+}
+
+priv fn Builder.clear_formatting(mut b: Builder) {
+    while !b.formatting.is_empty() {
+        let entry = b.formatting[b.formatting.len() - 1]
+        let _ = b.formatting.try_pop()
+        if entry == NONE { return }
+    }
+}
+
+priv fn Builder.reconstruct(mut b: Builder) {
+    let count = b.formatting.len()
+    if count == 0 { return }
+    let i = count - 1
+    if b.formatting[i] == NONE || position(b.open, b.formatting[i]).is_some() { return }
+    while i > 0 {
+        i -= 1
+        if b.formatting[i] == NONE || position(b.open, b.formatting[i]).is_some() {
+            i += 1
+            break
+        }
+    }
+    while i < count {
+        let at = b.place(NONE)
+        let id = b.copy_element(b.formatting[i])
+        b.doc.insert(at.parent, at.before, id)
+        b.open.push(id)
+        b.formatting[i] = id
+        i += 1
+    }
+}
+
+/// The last formatting element called `name` after the last marker.
+priv fn Builder.formatting_index(b: Builder, name: str) -> Option<u64> {
+    let i = b.formatting.len()
+    while i > 0 {
+        i -= 1
+        if b.formatting[i] == NONE { break }
+        if b.doc.nodes[b.formatting[i].to_u64()].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// The adoption agency algorithm, run for the end tag `name`.
+priv fn Builder.adopt(mut b: Builder, name: str) {
+    if b.current_is(name) && position(b.formatting, b.current()).is_none() {
+        b.pop()
+        return
+    }
+    for _ in 0..8 {
+        let listed: u64 = 0
+        if b.formatting_index(name) is .Some(i) {
+            listed = i
+        } else {
+            b.end_other(name)
+            return
+        }
+        let element = b.formatting[listed]
+        let at: u64 = 0
+        if position(b.open, element) is .Some(i) {
+            at = i
+        } else {
+            let _ = b.formatting.try_remove(listed)
+            return
+        }
+        if !b.node_in_scope(element) { return }
+        let furthest = NONE
+        let above = at + 1
+        while above < b.open.len() {
+            if b.is_special(b.open[above]) {
+                furthest = b.open[above]
+                break
+            }
+            above += 1
+        }
+        if furthest == NONE {
+            b.open.truncate(at)
+            let _ = b.formatting.try_remove(listed)
+            return
+        }
+        let ancestor = b.open[at - 1]
+        let bookmark = listed
+        let last = furthest
+        let index = above
+        let inner: u32 = 0
+        loop {
+            inner += 1
+            index -= 1
+            let node = b.open[index]
+            if node == element { break }
+            if inner > 3 {
+                if position(b.formatting, node) is .Some(i) {
+                    let _ = b.formatting.try_remove(i)
+                    if i < bookmark { bookmark -= 1 }
+                }
+            }
+            if position(b.formatting, node) is .Some(i) {
+                let copy = b.copy_element(node)
+                b.formatting[i] = copy
+                b.open[index] = copy
+                if last == furthest { bookmark = i + 1 }
+                b.doc.insert(copy, NONE, last)
+                last = copy
+            } else {
+                let _ = b.open.try_remove(index)
+            }
+        }
+        let target = b.place(ancestor)
+        b.doc.insert(target.parent, target.before, last)
+        let copy = b.copy_element(element)
+        while b.doc.nodes[furthest.to_u64()].first != NONE {
+            let child = b.doc.nodes[furthest.to_u64()].first
+            b.doc.insert(copy, NONE, child)
+        }
+        b.doc.insert(furthest, NONE, copy)
+        if position(b.formatting, element) is .Some(i) {
+            let _ = b.formatting.try_remove(i)
+            if i < bookmark { bookmark -= 1 }
+        }
+        let slot = std.num.min(bookmark, b.formatting.len())
+        if slot == b.formatting.len() {
+            b.formatting.push(copy)
+        } else {
+            try { b.formatting.insert(slot, copy)? } catch { std.NotFound {} => () }
+        }
+        b.remove_open(element)
+        let below = (position(b.open, furthest) ?? 0) + 1
+        if below >= b.open.len() {
+            b.open.push(copy)
+        } else {
+            try { b.open.insert(below, copy)? } catch { std.NotFound {} => () }
+        }
+    }
+}
+
+/// "Any other end tag" in the body.
+priv fn Builder.end_other(mut b: Builder, name: str) {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        let id = b.open[i]
+        if b.is_html(id, name) {
+            b.implied_end_tags(name)
+            b.open.truncate(i)
+            return
+        }
+        if b.is_special(id) { return }
+    }
+}
+
+priv fn Builder.reset_mode(mut b: Builder) {
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        let id = b.open[i]
+        let last = i == 0
+        if b.ns_of(id) == .Html {
+            let name = b.name_of(id)
+            match name {
+                "select" => {
+                    let k = i
+                    while k > 0 {
+                        k -= 1
+                        if b.is_html(b.open[k], "template") { break }
+                        if b.is_html(b.open[k], "table") {
+                            b.mode = .InSelectInTable
+                            return
+                        }
+                    }
+                    b.mode = .InSelect
+                    return
+                },
+                "td" | "th" => if !last {
+                    b.mode = .InCell
+                    return
+                },
+                "tr" => {
+                    b.mode = .InRow
+                    return
+                },
+                "tbody" | "thead" | "tfoot" => {
+                    b.mode = .InTableBody
+                    return
+                },
+                "caption" => {
+                    b.mode = .InCaption
+                    return
+                },
+                "colgroup" => {
+                    b.mode = .InColumnGroup
+                    return
+                },
+                "table" => {
+                    b.mode = .InTable
+                    return
+                },
+                "template" => {
+                    b.mode = if b.templates.is_empty() { .InBody } else { b.templates[b.templates.len() - 1] }
+                    return
+                },
+                "head" => if !last {
+                    b.mode = .InHead
+                    return
+                },
+                "body" => {
+                    b.mode = .InBody
+                    return
+                },
+                "frameset" => {
+                    b.mode = .InFrameset
+                    return
+                },
+                "html" => {
+                    b.mode = if b.head == NONE { .BeforeHead } else { .AfterHead }
+                    return
+                },
+                _ => (),
+            }
+        }
+    }
+    b.mode = .InBody
+}
+
+// Dispatch. Every handler returns true to have the token processed again.
+
+priv fn Builder.step(mut b: Builder, mut t: Token) -> bool {
+    if b.is_foreign(t) { return b.foreign(mut t) }
+    b.by_mode(mut t)
+}
+
+priv fn Builder.by_mode(mut b: Builder, mut t: Token) -> bool {
+    match b.mode {
+        .Initial => b.initial(mut t),
+        .BeforeHtml => b.before_html(mut t),
+        .BeforeHead => b.before_head(mut t),
+        .InHead => b.in_head(mut t),
+        .AfterHead => b.after_head(mut t),
+        .InBody => b.in_body(mut t),
+        .Text => b.text(t),
+        .InTable => b.in_table(mut t),
+        .InCaption => b.in_caption(mut t),
+        .InColumnGroup => b.in_column_group(mut t),
+        .InTableBody => b.in_table_body(mut t),
+        .InRow => b.in_row(mut t),
+        .InCell => b.in_cell(mut t),
+        .InSelect => b.in_select(mut t),
+        .InSelectInTable => b.in_select_in_table(mut t),
+        .InTemplate => b.in_template(mut t),
+        .AfterBody => b.after_body(mut t),
+        .InFrameset => b.in_frameset(mut t),
+        .AfterFrameset => b.after_frameset(mut t),
+        .AfterAfterBody => b.after_after_body(mut t),
+        .AfterAfterFrameset => b.after_after_frameset(mut t),
+    }
+}
+
+priv fn Builder.is_text_integration_point(b: Builder, id: u32) -> bool {
+    b.ns_of(id) == .MathMl && match b.name_of(id) {
+        "mi" | "mo" | "mn" | "ms" | "mtext" => true,
+        _ => false,
+    }
+}
+
+priv fn Builder.is_html_integration_point(b: Builder, id: u32) -> bool {
+    let name = b.name_of(id)
+    match b.ns_of(id) {
+        .Html => false,
+        .Svg => name == "foreignObject" || name == "desc" || name == "title",
+        .MathMl => name == "annotation-xml" && match b.doc.attr(id, "encoding") {
+            .Some(value) => std.text.eq_ignore_ascii_case(value, "text/html")
+                || std.text.eq_ignore_ascii_case(value, "application/xhtml+xml"),
+            .None => false,
+        },
+    }
+}
+
+priv fn Builder.is_foreign(b: Builder, t: Token) -> bool {
+    if b.open.is_empty() { return false }
+    let id = b.current()
+    if b.ns_of(id) == .Html || t.kind == .Eof { return false }
+    if b.is_text_integration_point(id) {
+        if t.kind == .Chars { return false }
+        if t.kind == .Start && t.name != "mglyph" && t.name != "malignmark" { return false }
+    }
+    if t.kind == .Start && t.name == "svg" && b.ns_of(id) == .MathMl && b.name_of(id) == "annotation-xml" {
+        return false
+    }
+    if (t.kind == .Start || t.kind == .Chars) && b.is_html_integration_point(id) { return false }
+    true
+}
+
+priv fn Builder.insert_foreign(mut b: Builder, ns: Ns, t: Token) {
+    let name = if ns == .Svg { svg_tag(t.name) } else { t.name.clone() }
+    let attrs = copy_attrs(t.attrs)
+    for i in 0..attrs.len() {
+        if ns == .Svg {
+            let adjusted = svg_attribute(attrs[i].name)
+            attrs[i].name = adjusted
+        } else if attrs[i].name == "definitionurl" {
+            attrs[i].name = "definitionURL"
+        }
+    }
+    let _ = b.insert_element(ns, move name, move attrs)
+    if t.self_closing { b.pop() }
+}
+
+priv fn Builder.foreign(mut b: Builder, mut t: Token) -> bool {
+    match t.kind {
+        .Chars => {
+            if !all_space(t.data) { b.frameset_ok = false }
+            b.insert_text(t.data)
+        },
+        .Comment => b.insert_comment(),
+        .Start => {
+            let breakout = is_breakout(t.name) || (t.name == "font"
+                && (has_attr(t.attrs, "color") || has_attr(t.attrs, "face") || has_attr(t.attrs, "size")))
+            if breakout { return b.break_out(mut t) }
+            b.insert_foreign(b.ns_of(b.current()), t)
+        },
+        .End => {
+            let i = b.open.len() - 1
+            loop {
+                if i == 0 { break }
+                if std.text.eq_ignore_ascii_case(b.name_of(b.open[i]), t.name) {
+                    b.open.truncate(i)
+                    break
+                }
+                i -= 1
+                if b.ns_of(b.open[i]) == .Html { return b.by_mode(mut t) }
+            }
+        },
+        _ => (),
+    }
+    false
+}
+
+priv fn Builder.break_out(mut b: Builder, mut t: Token) -> bool {
+    loop {
+        let id = b.current()
+        if b.ns_of(id) == .Html || b.is_text_integration_point(id) || b.is_html_integration_point(id) { break }
+        b.pop()
+    }
+    b.by_mode(mut t)
+}
+
+// Insertion modes.
+
+priv fn Builder.initial(mut b: Builder, mut t: Token) -> bool {
+    match t.kind {
+        .Chars => {
+            let _ = take_space(mut t)
+            if t.data.is_empty() { return false }
+        },
+        .Comment => {
+            b.comment_in(DOCUMENT)
+            return false
+        },
+        .Doctype => {
+            let id = b.doc.add(Node { kind: .Doctype, name: t.name.clone() })
+            b.doc.insert(DOCUMENT, NONE, id)
+            b.quirks = t.quirks
+            b.mode = .BeforeHtml
+            return false
+        },
+        _ => (),
+    }
+    b.quirks = true
+    b.mode = .BeforeHtml
+    true
+}
+
+priv fn Builder.create_root(mut b: Builder, move attrs: Vec<Attr>) {
+    let id = b.create(.Html, "html", move attrs)
+    b.doc.insert(DOCUMENT, NONE, id)
+    b.open.push(id)
+    b.mode = .BeforeHead
+}
+
+priv fn Builder.before_html(mut b: Builder, mut t: Token) -> bool {
+    match t.kind {
+        .Doctype => return false,
+        .Comment => {
+            b.comment_in(DOCUMENT)
+            return false
+        },
+        .Chars => {
+            let _ = take_space(mut t)
+            if t.data.is_empty() { return false }
+        },
+        .Start => if t.name == "html" {
+            b.create_root(copy_attrs(t.attrs))
+            return false
+        },
+        .End => match t.name {
+            "head" | "body" | "html" | "br" => (),
+            _ => return false,
+        },
+        _ => (),
+    }
+    b.create_root([])
+    true
+}
+
+priv fn Builder.before_head(mut b: Builder, mut t: Token) -> bool {
+    match t.kind {
+        .Chars => {
+            let _ = take_space(mut t)
+            if t.data.is_empty() { return false }
+        },
+        .Comment => {
+            b.insert_comment()
+            return false
+        },
+        .Doctype => return false,
+        .Start => {
+            if t.name == "html" { return b.in_body(mut t) }
+            if t.name == "head" {
+                b.head = b.insert_tag(t)
+                b.mode = .InHead
+                return false
+            }
+        },
+        .End => match t.name {
+            "head" | "body" | "html" | "br" => (),
+            _ => return false,
+        },
+        _ => (),
+    }
+    b.head = b.insert_phantom("head")
+    b.mode = .InHead
+    true
+}
+
+priv fn Builder.in_head(mut b: Builder, mut t: Token) -> bool {
+    match t.kind {
+        .Chars => {
+            let space = take_space(mut t)
+            b.insert_text(space)
+            if t.data.is_empty() { return false }
+        },
+        .Comment => {
+            b.insert_comment()
+            return false
+        },
+        .Doctype => return false,
+        .Start => match t.name {
+            "html" => return b.in_body(mut t),
+            "base" | "basefont" | "bgsound" | "link" | "meta" => {
+                b.insert_void(t)
+                return false
+            },
+            "title" => {
+                b.raw_element(t, .Rcdata)
+                return false
+            },
+            "noscript" | "noframes" | "style" => {
+                b.raw_element(t, .Rawtext)
+                return false
+            },
+            "script" => {
+                b.raw_element(t, .ScriptData)
+                return false
+            },
+            "template" => {
+                let _ = b.insert_tag(t)
+                b.formatting.push(NONE)
+                b.frameset_ok = false
+                b.mode = .InTemplate
+                b.templates.push(.InTemplate)
+                return false
+            },
+            "head" => return false,
+            _ => (),
+        },
+        .End => match t.name {
+            "head" => {
+                b.pop()
+                b.mode = .AfterHead
+                return false
+            },
+            "template" => {
+                if !b.has_template() { return false }
+                b.all_implied_end_tags()
+                b.pop_until("template")
+                b.clear_formatting()
+                let _ = b.templates.try_pop()
+                b.reset_mode()
+                return false
+            },
+            "body" | "html" | "br" => (),
+            _ => return false,
+        },
+        _ => (),
+    }
+    b.pop()
+    b.mode = .AfterHead
+    true
+}
+
+priv fn Builder.after_head(mut b: Builder, mut t: Token) -> bool {
+    match t.kind {
+        .Chars => {
+            let space = take_space(mut t)
+            b.insert_text(space)
+            if t.data.is_empty() { return false }
+        },
+        .Comment => {
+            b.insert_comment()
+            return false
+        },
+        .Doctype => return false,
+        .Start => match t.name {
+            "html" => return b.in_body(mut t),
+            "body" => {
+                let _ = b.insert_tag(t)
+                b.frameset_ok = false
+                b.mode = .InBody
+                return false
+            },
+            "frameset" => {
+                let _ = b.insert_tag(t)
+                b.mode = .InFrameset
+                return false
+            },
+            "base" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "script" | "style" | "template"
+            | "title" => {
+                let head = b.head
+                b.open.push(head)
+                let again = b.in_head(mut t)
+                b.remove_open(head)
+                return again
+            },
+            "head" => return false,
+            _ => (),
+        },
+        .End => match t.name {
+            "template" => return b.in_head(mut t),
+            "body" | "html" | "br" => (),
+            _ => return false,
+        },
+        _ => (),
+    }
+    let _ = b.insert_phantom("body")
+    b.frameset_ok = true
+    b.mode = .InBody
+    true
+}
+
+priv fn Builder.in_body(mut b: Builder, mut t: Token) -> bool {
+    match t.kind {
+        .Chars => {
+            b.reconstruct()
+            b.insert_text(t.data)
+            if !all_space(t.data) { b.frameset_ok = false }
+            false
+        },
+        .Comment => {
+            b.insert_comment()
+            false
+        },
+        .Doctype => false,
+        .Start => b.body_start(mut t),
+        .End => b.body_end(mut t),
+        .Eof => if b.templates.is_empty() { false } else { b.in_template(mut t) },
+    }
+}
+
+/// An `li`, `dd` or `dt` start tag closes the previous item of its list.
+priv fn Builder.list_item(mut b: Builder, t: Token) {
+    b.frameset_ok = false
+    let i = b.open.len()
+    while i > 0 {
+        i -= 1
+        let id = b.open[i]
+        let name = if b.ns_of(id) == .Html { b.name_of(id) } else { "" }
+        let same = if t.name == "li" { name == "li" } else { name == "dd" || name == "dt" }
+        if same {
+            b.implied_end_tags(name)
+            b.pop_until(name)
+            break
+        }
+        if b.is_special(id) && name != "address" && name != "div" && name != "p" { break }
+    }
+    b.close_p_in_button_scope()
+    let _ = b.insert_tag(t)
+}
+
+priv fn Builder.body_start(mut b: Builder, mut t: Token) -> bool {
+    match t.name {
+        "html" => if !b.has_template() && !b.open.is_empty() { b.merge_attrs(b.open[0], t) },
+        "base" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "script" | "style" | "template" | "title" => {
+            return b.in_head(mut t)
+        },
+        "body" => {
+            if b.open.len() >= 2 && b.is_html(b.open[1], "body") && !b.has_template() {
+                b.frameset_ok = false
+                b.merge_attrs(b.open[1], t)
+            }
+        },
+        "frameset" => {
+            if b.open.len() >= 2 && b.is_html(b.open[1], "body") && b.frameset_ok {
+                b.doc.detach(b.open[1])
+                b.open.truncate(1)
+                let _ = b.insert_tag(t)
+                b.mode = .InFrameset
+            }
+        },
+        "address" | "article" | "aside" | "blockquote" | "center" | "details" | "dialog" | "dir" | "div" | "dl"
+        | "fieldset" | "figcaption" | "figure" | "footer" | "header" | "hgroup" | "main" | "menu" | "nav" | "ol" | "p"
+        | "section" | "summary" | "ul" => {
+            b.close_p_in_button_scope()
+            let _ = b.insert_tag(t)
+        },
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+            b.close_p_in_button_scope()
+            if is_heading(b.current_name()) { b.pop() }
+            let _ = b.insert_tag(t)
+        },
+        "pre" | "listing" => {
+            b.close_p_in_button_scope()
+            let _ = b.insert_tag(t)
+            b.skip_newline = true
+            b.frameset_ok = false
+        },
+        "form" => {
+            let template = b.has_template()
+            if b.form == NONE || template {
+                b.close_p_in_button_scope()
+                let id = b.insert_tag(t)
+                if !template { b.form = id }
+            }
+        },
+        "li" | "dd" | "dt" => b.list_item(t),
+        "plaintext" => {
+            b.close_p_in_button_scope()
+            let _ = b.insert_tag(t)
+            b.tok.state = .Plaintext
+        },
+        "button" => {
+            if b.in_scope("button", .Default) {
+                b.implied_end_tags("")
+                b.pop_until("button")
+            }
+            b.reconstruct()
+            let _ = b.insert_tag(t)
+            b.frameset_ok = false
+        },
+        "a" => {
+            if b.formatting_index("a") is .Some(i) {
+                let old = b.formatting[i]
+                b.adopt("a")
+                if position(b.formatting, old) is .Some(k) {
+                    let _ = b.formatting.try_remove(k)
+                }
+                b.remove_open(old)
+            }
+            b.reconstruct()
+            let id = b.insert_tag(t)
+            b.push_formatting(id)
+        },
+        "b" | "big" | "code" | "em" | "font" | "i" | "s" | "small" | "strike" | "strong" | "tt" | "u" => {
+            b.reconstruct()
+            let id = b.insert_tag(t)
+            b.push_formatting(id)
+        },
+        "nobr" => {
+            b.reconstruct()
+            if b.in_scope("nobr", .Default) {
+                b.adopt("nobr")
+                b.reconstruct()
+            }
+            let id = b.insert_tag(t)
+            b.push_formatting(id)
+        },
+        "applet" | "marquee" | "object" => {
+            b.reconstruct()
+            let _ = b.insert_tag(t)
+            b.formatting.push(NONE)
+            b.frameset_ok = false
+        },
+        "table" => {
+            if !b.quirks { b.close_p_in_button_scope() }
+            let _ = b.insert_tag(t)
+            b.frameset_ok = false
+            b.mode = .InTable
+        },
+        "area" | "br" | "embed" | "img" | "keygen" | "wbr" => {
+            b.reconstruct()
+            b.insert_void(t)
+            b.frameset_ok = false
+        },
+        "input" => {
+            b.reconstruct()
+            b.insert_void(t)
+            if !is_hidden_input(t) { b.frameset_ok = false }
+        },
+        "param" | "source" | "track" => b.insert_void(t),
+        "hr" => {
+            b.close_p_in_button_scope()
+            b.insert_void(t)
+            b.frameset_ok = false
+        },
+        "image" => {
+            t.name = "img"
+            return true
+        },
+        "textarea" => {
+            b.raw_element(t, .Rcdata)
+            b.skip_newline = true
+            b.frameset_ok = false
+        },
+        "xmp" => {
+            b.close_p_in_button_scope()
+            b.reconstruct()
+            b.frameset_ok = false
+            b.raw_element(t, .Rawtext)
+        },
+        "iframe" => {
+            b.frameset_ok = false
+            b.raw_element(t, .Rawtext)
+        },
+        "noembed" | "noscript" => b.raw_element(t, .Rawtext),
+        "select" => {
+            b.reconstruct()
+            let _ = b.insert_tag(t)
+            b.frameset_ok = false
+            b.mode = match b.mode {
+                .InTable | .InCaption | .InTableBody | .InRow | .InCell => .InSelectInTable,
+                _ => .InSelect,
+            }
+        },
+        "optgroup" | "option" => {
+            if b.current_is("option") { b.pop() }
+            b.reconstruct()
+            let _ = b.insert_tag(t)
+        },
+        "rb" | "rtc" => {
+            if b.in_scope("ruby", .Default) { b.implied_end_tags("") }
+            let _ = b.insert_tag(t)
+        },
+        "rp" | "rt" => {
+            if b.in_scope("ruby", .Default) { b.implied_end_tags("rtc") }
+            let _ = b.insert_tag(t)
+        },
+        "math" => {
+            b.reconstruct()
+            b.insert_foreign(.MathMl, t)
+        },
+        "svg" => {
+            b.reconstruct()
+            b.insert_foreign(.Svg, t)
+        },
+        "caption" | "col" | "colgroup" | "frame" | "head" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => (),
+        _ => {
+            b.reconstruct()
+            let _ = b.insert_tag(t)
+        },
+    }
+    false
+}
+
+priv fn is_hidden_input(t: Token) -> bool {
+    for i in 0..t.attrs.len() {
+        if t.attrs[i].name == "type" { return std.text.eq_ignore_ascii_case(t.attrs[i].value, "hidden") }
+    }
+    false
+}
+
+priv fn Builder.body_end(mut b: Builder, mut t: Token) -> bool {
+    match t.name {
+        "template" => return b.in_head(mut t),
+        "body" => if b.in_scope("body", .Default) { b.mode = .AfterBody },
+        "html" => if b.in_scope("body", .Default) {
+            b.mode = .AfterBody
+            return true
+        },
+        "address" | "article" | "aside" | "blockquote" | "button" | "center" | "details" | "dialog" | "dir" | "div"
+        | "dl" | "fieldset" | "figcaption" | "figure" | "footer" | "header" | "hgroup" | "listing" | "main" | "menu"
+        | "nav" | "ol" | "pre" | "section" | "summary" | "ul" => {
+            if b.in_scope(t.name, .Default) {
+                b.implied_end_tags("")
+                b.pop_until(t.name)
+            }
+        },
+        "form" => {
+            if !b.has_template() {
+                let node = b.form
+                b.form = NONE
+                if node != NONE && b.node_in_scope(node) {
+                    b.implied_end_tags("")
+                    b.remove_open(node)
+                }
+            } else if b.in_scope("form", .Default) {
+                b.implied_end_tags("")
+                b.pop_until("form")
+            }
+        },
+        "p" => {
+            if !b.in_scope("p", .Button) {
+                let _ = b.insert_phantom("p")
+            }
+            b.close_p()
+        },
+        "li" => if b.in_scope("li", .ListItem) {
+            b.implied_end_tags("li")
+            b.pop_until("li")
+        },
+        "dd" | "dt" => if b.in_scope(t.name, .Default) {
+            b.implied_end_tags(t.name)
+            b.pop_until(t.name)
+        },
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => if b.heading_in_scope() {
+            b.implied_end_tags("")
+            b.pop_until_heading()
+        },
+        "a" | "b" | "big" | "code" | "em" | "font" | "i" | "nobr" | "s" | "small" | "strike" | "strong" | "tt" | "u" => {
+            b.adopt(t.name)
+        },
+        "applet" | "marquee" | "object" => if b.in_scope(t.name, .Default) {
+            b.implied_end_tags("")
+            b.pop_until(t.name)
+            b.clear_formatting()
+        },
+        "br" => {
+            t.kind = .Start
+            t.attrs = []
+            return b.body_start(mut t)
+        },
+        _ => b.end_other(t.name),
+    }
+    false
+}
+
+priv fn Builder.text(mut b: Builder, t: Token) -> bool {
+    match t.kind {
+        .Chars => {
+            b.insert_text(t.data)
+            false
+        },
+        .Eof => {
+            b.pop()
+            b.mode = b.original
+            true
+        },
+        _ => {
+            b.pop()
+            b.mode = b.original
+            false
+        },
+    }
+}
+
+/// Handles a token the table modes have no rule for, moving content out of the table.
+priv fn Builder.fostered(mut b: Builder, mut t: Token) -> bool {
+    b.foster = true
+    let again = b.in_body(mut t)
+    b.foster = false
+    again
+}
+
+priv fn Builder.in_table(mut b: Builder, mut t: Token) -> bool {
+    match t.kind {
+        .Chars => {
+            let table_text = match b.current_name() {
+                "table" | "tbody" | "template" | "tfoot" | "thead" | "tr" => true,
+                _ => false,
+            }
+            if table_text && all_space(t.data) {
+                b.insert_text(t.data)
+                return false
+            }
+            return b.fostered(mut t)
+        },
+        .Comment => {
+            b.insert_comment()
+            return false
+        },
+        .Doctype => return false,
+        .Start => match t.name {
+            "caption" => {
+                b.clear_to_table()
+                b.formatting.push(NONE)
+                let _ = b.insert_tag(t)
+                b.mode = .InCaption
+                return false
+            },
+            "colgroup" => {
+                b.clear_to_table()
+                let _ = b.insert_tag(t)
+                b.mode = .InColumnGroup
+                return false
+            },
+            "col" => {
+                b.clear_to_table()
+                let _ = b.insert_phantom("colgroup")
+                b.mode = .InColumnGroup
+                return true
+            },
+            "tbody" | "tfoot" | "thead" => {
+                b.clear_to_table()
+                let _ = b.insert_tag(t)
+                b.mode = .InTableBody
+                return false
+            },
+            "td" | "th" | "tr" => {
+                b.clear_to_table()
+                let _ = b.insert_phantom("tbody")
+                b.mode = .InTableBody
+                return true
+            },
+            "table" => {
+                if !b.in_scope("table", .Table) { return false }
+                b.pop_until("table")
+                b.reset_mode()
+                return true
+            },
+            "style" | "script" | "template" => return b.in_head(mut t),
+            "input" => if is_hidden_input(t) {
+                b.insert_void(t)
+                return false
+            },
+            "form" => {
+                if !b.has_template() && b.form == NONE {
+                    b.form = b.insert_tag(t)
+                    b.pop()
+                }
+                return false
+            },
+            _ => (),
+        },
+        .End => match t.name {
+            "table" => {
+                if !b.in_scope("table", .Table) { return false }
+                b.pop_until("table")
+                b.reset_mode()
+                return false
+            },
+            "body" | "caption" | "col" | "colgroup" | "html" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => {
+                return false
+            },
+            "template" => return b.in_head(mut t),
+            _ => (),
+        },
+        .Eof => return b.in_body(mut t),
+    }
+    b.fostered(mut t)
+}
+
+priv fn Builder.close_caption(mut b: Builder) -> bool {
+    if !b.in_scope("caption", .Table) { return false }
+    b.implied_end_tags("")
+    b.pop_until("caption")
+    b.clear_formatting()
+    b.mode = .InTable
+    true
+}
+
+priv fn Builder.in_caption(mut b: Builder, mut t: Token) -> bool {
+    match t.kind {
+        .Start => match t.name {
+            "caption" | "col" | "colgroup" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => return b.close_caption(),
+            _ => (),
+        },
+        .End => match t.name {
+            "caption" => {
+                let _ = b.close_caption()
+                return false
+            },
+            "table" => return b.close_caption(),
+            "body" | "col" | "colgroup" | "html" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => return false,
+            _ => (),
+        },
+        _ => (),
+    }
+    b.in_body(mut t)
+}
+
+priv fn Builder.in_column_group(mut b: Builder, mut t: Token) -> bool {
+    match t.kind {
+        .Chars => {
+            let space = take_space(mut t)
+            b.insert_text(space)
+            if t.data.is_empty() { return false }
+        },
+        .Comment => {
+            b.insert_comment()
+            return false
+        },
+        .Doctype => return false,
+        .Start => match t.name {
+            "html" => return b.in_body(mut t),
+            "col" => {
+                b.insert_void(t)
+                return false
+            },
+            "template" => return b.in_head(mut t),
+            _ => (),
+        },
+        .End => match t.name {
+            "colgroup" => {
+                if b.current_is("colgroup") {
+                    b.pop()
+                    b.mode = .InTable
+                }
+                return false
+            },
+            "col" => return false,
+            "template" => return b.in_head(mut t),
+            _ => (),
+        },
+        .Eof => return b.in_body(mut t),
+    }
+    if !b.current_is("colgroup") { return false }
+    b.pop()
+    b.mode = .InTable
+    true
+}
+
+priv fn Builder.table_body_in_scope(b: Builder) -> bool {
+    b.in_scope("tbody", .Table) || b.in_scope("thead", .Table) || b.in_scope("tfoot", .Table)
+}
+
+priv fn Builder.in_table_body(mut b: Builder, mut t: Token) -> bool {
+    match t.kind {
+        .Start => match t.name {
+            "tr" => {
+                b.clear_to_table_body()
+                let _ = b.insert_tag(t)
+                b.mode = .InRow
+                return false
+            },
+            "th" | "td" => {
+                b.clear_to_table_body()
+                let _ = b.insert_phantom("tr")
+                b.mode = .InRow
+                return true
+            },
+            "caption" | "col" | "colgroup" | "tbody" | "tfoot" | "thead" => {
+                if !b.table_body_in_scope() { return false }
+                b.clear_to_table_body()
+                b.pop()
+                b.mode = .InTable
+                return true
+            },
+            _ => (),
+        },
+        .End => match t.name {
+            "tbody" | "tfoot" | "thead" => {
+                if b.in_scope(t.name, .Table) {
+                    b.clear_to_table_body()
+                    b.pop()
+                    b.mode = .InTable
+                }
+                return false
+            },
+            "table" => {
+                if !b.table_body_in_scope() { return false }
+                b.clear_to_table_body()
+                b.pop()
+                b.mode = .InTable
+                return true
+            },
+            "body" | "caption" | "col" | "colgroup" | "html" | "td" | "th" | "tr" => return false,
+            _ => (),
+        },
+        _ => (),
+    }
+    b.in_table(mut t)
+}
+
+priv fn Builder.close_row(mut b: Builder) -> bool {
+    if !b.in_scope("tr", .Table) { return false }
+    b.clear_to_row()
+    b.pop()
+    b.mode = .InTableBody
+    true
+}
+
+priv fn Builder.in_row(mut b: Builder, mut t: Token) -> bool {
+    match t.kind {
+        .Start => match t.name {
+            "th" | "td" => {
+                b.clear_to_row()
+                let _ = b.insert_tag(t)
+                b.mode = .InCell
+                b.formatting.push(NONE)
+                return false
+            },
+            "caption" | "col" | "colgroup" | "tbody" | "tfoot" | "thead" | "tr" => return b.close_row(),
+            _ => (),
+        },
+        .End => match t.name {
+            "tr" => {
+                let _ = b.close_row()
+                return false
+            },
+            "table" => return b.close_row(),
+            "tbody" | "tfoot" | "thead" => {
+                if !b.in_scope(t.name, .Table) { return false }
+                return b.close_row()
+            },
+            "body" | "caption" | "col" | "colgroup" | "html" | "td" | "th" => return false,
+            _ => (),
+        },
+        _ => (),
+    }
+    b.in_table(mut t)
+}
+
+priv fn Builder.close_cell(mut b: Builder) {
+    b.implied_end_tags("")
+    b.pop_until_cell()
+    b.clear_formatting()
+    b.mode = .InRow
+}
+
+priv fn Builder.in_cell(mut b: Builder, mut t: Token) -> bool {
+    match t.kind {
+        .Start => match t.name {
+            "caption" | "col" | "colgroup" | "tbody" | "td" | "tfoot" | "th" | "thead" | "tr" => {
+                if !b.in_scope("td", .Table) && !b.in_scope("th", .Table) { return false }
+                b.close_cell()
+                return true
+            },
+            _ => (),
+        },
+        .End => match t.name {
+            "td" | "th" => {
+                if b.in_scope(t.name, .Table) {
+                    b.implied_end_tags("")
+                    b.pop_until(t.name)
+                    b.clear_formatting()
+                    b.mode = .InRow
+                }
+                return false
+            },
+            "body" | "caption" | "col" | "colgroup" | "html" => return false,
+            "table" | "tbody" | "tfoot" | "thead" | "tr" => {
+                if !b.in_scope(t.name, .Table) { return false }
+                b.close_cell()
+                return true
+            },
+            _ => (),
+        },
+        _ => (),
+    }
+    b.in_body(mut t)
+}
+
+priv fn Builder.close_select(mut b: Builder) {
+    b.pop_until("select")
+    b.reset_mode()
+}
+
+priv fn Builder.in_select(mut b: Builder, mut t: Token) -> bool {
+    match t.kind {
+        .Chars => b.insert_text(t.data),
+        .Comment => b.insert_comment(),
+        .Start => match t.name {
+            "html" => return b.in_body(mut t),
+            "option" => {
+                if b.current_is("option") { b.pop() }
+                let _ = b.insert_tag(t)
+            },
+            "optgroup" => {
+                if b.current_is("option") { b.pop() }
+                if b.current_is("optgroup") { b.pop() }
+                let _ = b.insert_tag(t)
+            },
+            "select" => if b.in_scope("select", .Select) { b.close_select() },
+            "input" | "keygen" | "textarea" => {
+                if !b.in_scope("select", .Select) { return false }
+                b.close_select()
+                return true
+            },
+            "script" | "template" => return b.in_head(mut t),
+            _ => (),
+        },
+        .End => match t.name {
+            "optgroup" => {
+                if b.current_is("option") && b.open.len() >= 2 && b.is_html(b.open[b.open.len() - 2], "optgroup") {
+                    b.pop()
+                }
+                if b.current_is("optgroup") { b.pop() }
+            },
+            "option" => if b.current_is("option") { b.pop() },
+            "select" => if b.in_scope("select", .Select) { b.close_select() },
+            "template" => return b.in_head(mut t),
+            _ => (),
+        },
+        .Eof => return b.in_body(mut t),
+        .Doctype => (),
+    }
+    false
+}
+
+priv fn Builder.in_select_in_table(mut b: Builder, mut t: Token) -> bool {
+    if t.kind == .Start || t.kind == .End {
+        match t.name {
+            "caption" | "table" | "tbody" | "tfoot" | "thead" | "tr" | "td" | "th" => {
+                if t.kind == .End && !b.in_scope(t.name, .Table) { return false }
+                b.close_select()
+                return true
+            },
+            _ => (),
+        }
+    }
+    b.in_select(mut t)
+}
+
+priv fn Builder.switch_template(mut b: Builder, mode: Mode) -> bool {
+    let _ = b.templates.try_pop()
+    b.templates.push(mode)
+    b.mode = mode
+    true
+}
+
+priv fn Builder.in_template(mut b: Builder, mut t: Token) -> bool {
+    match t.kind {
+        .Chars | .Comment | .Doctype => b.in_body(mut t),
+        .Start => match t.name {
+            "base" | "basefont" | "bgsound" | "link" | "meta" | "noframes" | "script" | "style" | "template"
+            | "title" => b.in_head(mut t),
+            "caption" | "colgroup" | "tbody" | "tfoot" | "thead" => b.switch_template(.InTable),
+            "col" => b.switch_template(.InColumnGroup),
+            "tr" => b.switch_template(.InTableBody),
+            "td" | "th" => b.switch_template(.InRow),
+            _ => b.switch_template(.InBody),
+        },
+        .End => if t.name == "template" { b.in_head(mut t) } else { false },
+        .Eof => {
+            if !b.has_template() { return false }
+            b.pop_until("template")
+            b.clear_formatting()
+            let _ = b.templates.try_pop()
+            b.reset_mode()
+            true
+        },
+    }
+}
+
+priv fn Builder.after_body(mut b: Builder, mut t: Token) -> bool {
+    match t.kind {
+        .Chars => if all_space(t.data) { return b.in_body(mut t) },
+        .Comment => {
+            b.comment_in(b.open[0])
+            return false
+        },
+        .Doctype => return false,
+        .Start => if t.name == "html" { return b.in_body(mut t) },
+        .End => if t.name == "html" {
+            b.mode = .AfterAfterBody
+            return false
+        },
+        .Eof => return false,
+    }
+    b.mode = .InBody
+    true
+}
+
+/// The whitespace of a run; frameset documents drop everything else.
+priv fn spaces_of(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        if space_byte(s.byte(i)) { std.text.push_byte(mut out, s.byte(i)) }
+    }
+    out
+}
+
+priv fn Builder.in_frameset(mut b: Builder, mut t: Token) -> bool {
+    match t.kind {
+        .Chars => b.insert_text(spaces_of(t.data)),
+        .Comment => b.insert_comment(),
+        .Start => match t.name {
+            "html" => return b.in_body(mut t),
+            "frameset" => {
+                let _ = b.insert_tag(t)
+            },
+            "frame" => b.insert_void(t),
+            "noframes" => return b.in_head(mut t),
+            _ => (),
+        },
+        .End => if t.name == "frameset" && b.open.len() > 1 {
+            b.pop()
+            if !b.current_is("frameset") { b.mode = .AfterFrameset }
+        },
+        _ => (),
+    }
+    false
+}
+
+priv fn Builder.after_frameset(mut b: Builder, mut t: Token) -> bool {
+    match t.kind {
+        .Chars => b.insert_text(spaces_of(t.data)),
+        .Comment => b.insert_comment(),
+        .Start => match t.name {
+            "html" => return b.in_body(mut t),
+            "noframes" => return b.in_head(mut t),
+            _ => (),
+        },
+        .End => if t.name == "html" { b.mode = .AfterAfterFrameset },
+        _ => (),
+    }
+    false
+}
+
+priv fn Builder.after_after_body(mut b: Builder, mut t: Token) -> bool {
+    match t.kind {
+        .Comment => {
+            b.comment_in(DOCUMENT)
+            return false
+        },
+        .Doctype => return b.in_body(mut t),
+        .Chars => if all_space(t.data) { return b.in_body(mut t) },
+        .Start => if t.name == "html" { return b.in_body(mut t) },
+        .Eof => return false,
+        .End => (),
+    }
+    b.mode = .InBody
+    true
+}
+
+priv fn Builder.after_after_frameset(mut b: Builder, mut t: Token) -> bool {
+    match t.kind {
+        .Comment => b.comment_in(DOCUMENT),
+        .Doctype => return b.in_body(mut t),
+        .Chars => {
+            let space = spaces_of(t.data)
+            if !space.is_empty() {
+                t.data = space
+                return b.in_body(mut t)
+            }
+        },
+        .Start => match t.name {
+            "html" => return b.in_body(mut t),
+            "noframes" => return b.in_head(mut t),
+            _ => (),
+        },
+        _ => (),
+    }
+    false
+}

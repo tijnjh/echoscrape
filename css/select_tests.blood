@@ -1,0 +1,49 @@
+/// The answers here are the ones `domino`, which the original used, gives.
+namespace echoscrape.css
+
+priv const PAGE: str = "<!DOCTYPE html><title>t</title><meta name=description content=d><link rel=\"shortcut icon\" href=/i.ico><div id=a class=\"x y\"><h1>one</h1><p>two</p><p lang=en-US>three</p><a href=/x>link</a></div><input type=checkbox checked><ul><li>first</li><li>second</li><li>third</li></ul>"
+
+/// The first match as `name:text`, `-` for none.
+priv fn selected(selector: str) -> str {
+    let d = echoscrape.html.parse(PAGE)
+    try {
+        if query_selector(d, selector)? is .Some(node) {
+            "${d.nodes[node.to_u64()].name}:${d.text_content(node)}"
+        } else {
+            "-"
+        }
+    } catch {
+        BadSelector {} => "error",
+    }
+}
+
+test "selects by tag, class, id and attribute" {
+    assert selected("link[rel=\"shortcut icon\"]") == "link:"
+    assert selected("meta[name=\"description\"]") == "meta:"
+    assert selected("DIV > H1") == "h1:one"
+    assert selected(".x.y > h1") == "h1:one"
+    assert selected("[class~=y] [href^=\"/\"]") == "a:link"
+    assert selected("[lang|=en]") == "p:three"
+    assert selected("h2, p") == "p:two"
+    assert selected("h2") == "-"
+}
+
+test "follows combinators and pseudo-classes" {
+    assert selected("h1 + p") == "p:two"
+    assert selected("h1 ~ a") == "a:link"
+    assert selected("#a p:nth-of-type(2)") == "p:three"
+    assert selected("p:not(:first-of-type)") == "p:three"
+    assert selected("li:nth-child(2n+1)") == "li:first"
+    assert selected("li:nth-last-child(2)") == "li:second"
+    assert selected("li:last-child") == "li:third"
+    assert selected("input:checked") == "input:"
+    assert selected("a:contains(lin)") == "a:link"
+}
+
+test "refuses what domino refuses" {
+    assert selected("[[") == "error"
+    assert selected("h1 >") == "error"
+    assert selected("p::before") == "error"
+    assert selected("p:hover") == "error"
+    assert selected(":has(> h1)") == "error"
+}

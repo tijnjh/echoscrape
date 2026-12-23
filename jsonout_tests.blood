@@ -1,0 +1,55 @@
+namespace echoscrape.jsonout
+
+priv fn rewritten(text: str) -> str {
+    try {
+        let value = std.json.Value.parse(text)?
+        let out = ""
+        push_value(mut out, value)
+        out
+    } catch {
+        std.json.Bad {} => "bad",
+    }
+}
+
+priv fn reportable(text: str) -> bool {
+    try {
+        let value = std.json.Value.parse(text)?
+        is_reportable(value)
+    } catch {
+        std.json.Bad {} => false,
+    }
+}
+
+test "formats numbers like JavaScript" {
+    assert number("500.0") == "500"
+    assert number("1e3") == "1000"
+    assert number("-0") == "0"
+    assert number("12345678901234567890") == "12345678901234567000"
+    assert number("1.5e-7") == "1.5e-7"
+    assert number("0.000001") == "0.000001"
+    assert number("123.456") == "123.456"
+    assert number("-0.5") == "-0.5"
+    assert number("1e21") == "1e+21"
+    assert number("1e20") == "100000000000000000000"
+    assert number("1.2345e25") == "1.2345e+25"
+    assert number("5e-324") == "5e-324"
+    assert number("1e999") == "null"
+}
+
+test "rewrites objects like a parse and stringify round trip" {
+    assert rewritten("{\"b\":1, \"10\":2, \"2\":3, \"a\":4, \"b\":5, \"01\":6}")
+        == "{\"2\":3,\"10\":2,\"b\":5,\"a\":4,\"01\":6}"
+    assert rewritten("[\"\\/\\u0001\\b\\f\\n\\\"\", true, null, {}]") == "[\"/\\u0001\\b\\f\\n\\\"\",true,null,{}]"
+}
+
+test "keeps only values with something in them" {
+    assert reportable("\"a\"")
+    assert reportable("{\"a\":\"x\"}")
+    assert reportable("[0,\"x\"]")
+    assert reportable("{\"a\":{}}")
+    assert !reportable("{\"a\":\"\",\"b\":0,\"c\":null,\"d\":false}")
+    assert !reportable("5")
+    assert !reportable("true")
+    assert !reportable("null")
+    assert !reportable("\"\"")
+}

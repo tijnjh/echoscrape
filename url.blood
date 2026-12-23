@@ -1,0 +1,295 @@
+/// The part of the WHATWG URL standard that `new URL()` applies to `http` and
+/// `https` URLs, plus the percent-decoding Hono applies to paths and queries.
+namespace echoscrape.url
+
+pub struct BadUrl {}
+
+pub struct Url {
+    pub scheme: str,
+    pub user: str = "",
+    pub password: str = "",
+    pub host: str,
+    pub port: Option<u16> = .None,
+    pub path: str,
+    pub query: Option<str> = .None,
+    pub fragment: Option<str> = .None,
+}
+
+pub fn Url.default_port(u: Url) -> u16 {
+    if u.scheme == "https" { 443 } else { 80 }
+}
+
+pub fn Url.has_credentials(u: Url) -> bool {
+    !u.user.is_empty() || !u.password.is_empty()
+}
+
+/// `host` or `host:port`, as `URL.host` reads.
+pub fn Url.host_port(u: Url) -> str {
+    let out = u.host.clone()
+    if u.port is .Some(p) {
+        out.push(":")
+        out.push_u64(p.to_u64())
+    }
+    out
+}
+
+/// The URL as `fetch` sends it: everything but the fragment.
+pub fn Url.without_fragment(u: Url) -> str {
+    let out = "${u.scheme}://"
+    if u.has_credentials() {
+        out.push(u.user)
+        if !u.password.is_empty() {
+            out.push(":")
+            out.push(u.password)
+        }
+        out.push("@")
+    }
+    let hp = u.host_port()
+    out.push(hp)
+    out.push(u.path)
+    if u.query is .Some(q) {
+        out.push("?")
+        out.push(q)
+    }
+    out
+}
+
+/// The same text `URL.toString()` gives.
+pub fn Url.href(u: Url) -> str {
+    let out = u.without_fragment()
+    if u.fragment is .Some(f) {
+        out.push("#")
+        out.push(f)
+    }
+    out
+}
+
+priv fn is_slash(b: u8) -> bool { b == '/' || b == '\\' }
+
+priv fn text(bytes: [u8]) -> str { std.text.from_utf8_lossy(bytes) }
+
+/// Parses an absolute `http` or `https` URL.
+pub fn parse(input: str) -> Url fails { BadUrl } {
+    let raw = std.bytes.of_str(input)
+    let from: u64 = 0
+    let to: u64 = raw.len()
+    while from < to && raw[from] <= ' ' { from += 1 }
+    while to > from && raw[to - 1] <= ' ' { to -= 1 }
+    let s: Vec<u8> = []
+    for i in from..to {
+        let b = raw[i]
+        if b != '\t' && b != '\n' && b != '\r' { s.push(b) }
+    }
+
+    let colon: u64 = 0
+    while colon < s.len() && s[colon] != ':' { colon += 1 }
+    if colon >= s.len() { fail BadUrl {} }
+    let scheme = std.text.ascii_lower_str(text(s[0..colon]))
+    if scheme != "http" && scheme != "https" { fail BadUrl {} }
+
+    let at = colon + 1
+    while at < s.len() && is_slash(s[at]) { at += 1 }
+    let end = at
+    while end < s.len() && !is_slash(s[end]) && s[end] != '?' && s[end] != '#' { end += 1 }
+
+    let out = Url { scheme, host: "", path: "/" }
+    let host_from = at
+    for i in at..end {
+        if s[i] == '@' { host_from = i + 1 }
+    }
+    if host_from > at {
+        let cut = host_from - 1
+        let colon_at = at
+        while colon_at < cut && s[colon_at] != ':' { colon_at += 1 }
+        out.user = encode(s[at..colon_at], .Userinfo)
+        if colon_at < cut { out.password = encode(s[colon_at + 1..cut], .Userinfo) }
+    }
+
+    let host_end = host_from
+    if host_end < end && s[host_end] == '[' {
+        while host_end < end && s[host_end] != ']' { host_end += 1 }
+        if host_end >= end { fail BadUrl {} }
+        host_end += 1
+    } else {
+        while host_end < end && s[host_end] != ':' { host_end += 1 }
+    }
+    if host_end < end {
+        if s[host_end] != ':' { fail BadUrl {} }
+        let port: u64 = 0
+        for i in host_end + 1..end {
+            if !std.text.is_ascii_digit(s[i]) { fail BadUrl {} }
+            port = port * 10 + (s[i] - '0').to_u64()
+            if port > 65535 { fail BadUrl {} }
+        }
+        if host_end + 1 < end && port != out.default_port().to_u64() {
+            out.port = .Some(port.to_u16())
+        }
+    }
+    if host_end == host_from { fail BadUrl {} }
+    out.host = parse_host(s[host_from..host_end])?
+
+    let path_end = end
+    while path_end < s.len() && s[path_end] != '?' && s[path_end] != '#' { path_end += 1 }
+    out.path = parse_path(s[end..path_end])
+
+    let rest = path_end
+    if rest < s.len() && s[rest] == '?' {
+        let q_end = rest + 1
+        while q_end < s.len() && s[q_end] != '#' { q_end += 1 }
+        out.query = .Some(encode(s[rest + 1..q_end], .Query))
+        rest = q_end
+    }
+    if rest < s.len() && s[rest] == '#' {
+        out.fragment = .Some(encode(s[rest + 1..s.len()], .Fragment))
+    }
+    out
+}
+
+@derive(Copy)
+priv enum EncodeSet { Path, Query, Fragment, Userinfo }
+
+priv fn must_encode(b: u8, set: EncodeSet) -> bool {
+    if b <= ' ' || b > '~' || b == '"' || b == '<' || b == '>' { return true }
+    match set {
+        .Fragment => b == '`',
+        .Query => b == '#' || b == '\'',
+        .Path => b == '#' || b == '?' || b == '`' || b == '{' || b == '}' || b == '^',
+        .Userinfo => b == '#' || b == '?' || b == '`' || b == '{' || b == '}' || b == '^'
+            || b == '/' || b == ':' || b == ';' || b == '=' || b == '@' || b == '[' || b == '\\' || b == ']' || b == '|',
+    }
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10 { '0' + n } else { 'A' + (n - 10) }
+}
+
+priv fn push_percent(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte('%')
+    out.push_byte(hex_digit(b >> 4))
+    out.push_byte(hex_digit(b & 15))
+}
+
+priv fn encode(bytes: [u8], set: EncodeSet) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        if must_encode(b, set) {
+            push_percent(mut out, b)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    text(out.view_of())
+}
+
+/// Resolves `.` and `..` segments, in any of their percent-encoded spellings.
+priv fn parse_path(path: [u8]) -> str {
+    if path.len() == 0 { return "/" }
+    let segments: Vec<str> = []
+    let at: u64 = 1
+    loop {
+        let end = at
+        while end < path.len() && !is_slash(path[end]) { end += 1 }
+        let last = end >= path.len()
+        let segment = encode(path[at..end], .Path)
+        let lower = std.text.ascii_lower_str(segment)
+        if lower == ".." || lower == ".%2e" || lower == "%2e." || lower == "%2e%2e" {
+            let _ = segments.pop() ?? ""
+            if last { segments.push("") }
+        } else if lower == "." || lower == "%2e" {
+            if last { segments.push("") }
+        } else {
+            segments.push(segment)
+        }
+        if last { break }
+        at = end + 1
+    }
+    let out = "/"
+    let joined = std.text.join(segments, "/")
+    out.push(joined)
+    out
+}
+
+/// Value of a hex digit, or 255.
+pub fn hex_value(b: u8) -> u8 {
+    if b >= '0' && b <= '9' { return b - '0' }
+    if b >= 'a' && b <= 'f' { return b - 'a' + 10 }
+    if b >= 'A' && b <= 'F' { return b - 'A' + 10 }
+    255
+}
+
+priv fn is_escape(s: [u8], i: u64) -> bool {
+    i + 2 < s.len() && s[i] == '%' && hex_value(s[i + 1]) < 16 && hex_value(s[i + 2]) < 16
+}
+
+priv fn is_reserved(b: u8) -> bool {
+    b == ';' || b == '/' || b == '?' || b == ':' || b == '@' || b == '&'
+        || b == '=' || b == '+' || b == '$' || b == ',' || b == '#' || b == '%'
+}
+
+/// Hono's `tryDecode`: each run of `%XX` escapes is decoded on its own, and a run
+/// that is not valid UTF-8 stays as written. With `keep_reserved` it behaves like
+/// `decodeURI`, leaving escapes of reserved characters (and `%25`) alone.
+pub fn decode(input: str, keep_reserved: bool) -> str {
+    let s = std.bytes.of_str(input)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if !is_escape(s, i) {
+            out.push_byte(s[i])
+            i += 1
+            continue
+        }
+        let start = i
+        let run: Vec<u8> = []
+        while is_escape(s, i) {
+            run.push(hex_value(s[i + 1]) * 16 + hex_value(s[i + 2]))
+            i += 3
+        }
+        let valid = try {
+            std.bytes.validate_utf8(run)?
+            true
+        } catch {
+            std.Malformed { .. } => false,
+        }
+        if !valid {
+            out.push_bytes(s[start..i])
+            continue
+        }
+        for k in 0..run.len() {
+            let b = run[k]
+            if keep_reserved && is_reserved(b) {
+                out.push_bytes(s[start + k * 3..start + k * 3 + 3])
+            } else {
+                out.push_byte(b)
+            }
+        }
+    }
+    text(out.view_of())
+}
+
+/// The first value of `key` in a raw query string, decoded as Hono's `c.req.query`.
+pub fn query_param(query: str, key: str) -> Option<str> {
+    let pairs = query.split("&")
+    for i in 0..pairs.len() {
+        let pair: str = pairs[i].clone()
+        let eq = pair.find("=") ?? pair.len()
+        let name: str = pair[0..eq].clone()
+        if decode(name.replace("+", " "), false) != key { continue }
+        if eq == pair.len() { return .Some("") }
+        let value: str = pair[eq + 1..pair.len()].clone()
+        return .Some(decode(value.replace("+", " "), false))
+    }
+    .None
+}
+
+/// `encodeURI`, for redirect targets with characters beyond Latin-1.
+pub fn encode_uri(input: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(input) {
+        let keep = std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '!' || b == '~'
+            || b == '*' || b == '\'' || b == '(' || b == ')' || b == ';' || b == ',' || b == '/' || b == '?'
+            || b == ':' || b == '@' || b == '&' || b == '=' || b == '+' || b == '$' || b == '#'
+        if keep { out.push_byte(b) } else { push_percent(mut out, b) }
+    }
+    text(out.view_of())
+}
